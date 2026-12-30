@@ -1878,8 +1878,24 @@ priv fn flush_host_cmds(
             }
             .SendInput { id, input } => {
                 if find_pane_coords(s.tabs, id) is .Some((ti, pi)) {
+                    let is_pointer = match input {
+                        .PointerMove { .. } => true,
+                        .PointerDown { .. } => true,
+                        .PointerUp { .. } => true,
+                        _ => false,
+                    }
                     let actions: Vec<ui.terminal.PaneAction> = []
                     s.tabs[ti].panes[pi].pane.handle_input(input, std.perf.now_ns(), mut actions)
+                    if is_pointer && !s.ctx_open && !s.quit_confirm_open {
+                        let cursor = if s.tabs[ti].panes[pi].pane.hover is .Some(_) {
+                            ui.PointerCursor.Pointer
+                        } else {
+                            ui.PointerCursor.Text
+                        }
+                        let _ = r.with_window(.Main) { mut win =>
+                            let _ = win.set_cursor(cursor)
+                        }
+                    }
                     if !actions.is_empty() {
                         process_actions(mut r, mut s, mut ptys, id, move actions)
                     }
