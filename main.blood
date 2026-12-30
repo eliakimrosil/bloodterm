@@ -3,16 +3,32 @@ namespace bloodterm
 @derive(Copy, Eq, Show)
 priv enum Win { Main }
 
+@derive(Copy, Eq)
+pub enum SplitLayout {
+    Columns,
+    Rows,
+}
+
 priv const FACE_TERM_REG: u8 = 16u8
 priv const FACE_TERM_BOLD: u8 = 17u8
+priv const FACE_TERM_ITALIC: u8 = 18u8
+priv const FACE_TERM_BOLD_ITALIC: u8 = 19u8
 priv const TAB_BAR_H: f32 = 25.0
+priv const MAX_PANES_PER_TAB: u64 = 4u64
 
 priv linear struct PtySlot {
     id: u64,
     session: ui.terminal.LocalSession,
 }
 
-pub struct TabEntry {
+pub struct FontSpecs {
+    pub regular: str,
+    pub bold: str,
+    pub italic: str,
+    pub bold_italic: str,
+}
+
+pub struct PaneSlot {
     pub id: u64,
     pub title: str,
     pub cwd: str,
@@ -22,9 +38,17 @@ pub struct TabEntry {
     pub exited: bool,
 }
 
+pub struct TabEntry {
+    pub id: u64,
+    pub layout: SplitLayout,
+    pub panes: Vec<PaneSlot>,
+    pub active_pane_idx: u64,
+}
+
 @derive(Eq)
 priv enum HostCmd {
-    SpawnTab { id: u64, cwd: str, program: str, args: Vec<str> },
+    SpawnPane { id: u64, cwd: str, program: str, args: Vec<str> },
+    ClosePane { id: u64 },
     CloseTab { id: u64 },
     DrainPty { id: u64 },
     SendInput { id: u64, input: ui.terminal.PaneInput },
@@ -39,14 +63,19 @@ priv enum HostCmd {
 
 @derive(Eq)
 pub enum Msg {
-    TermInput(ui.InputEvent),
+    PaneInput { pane_id: u64, ev: ui.InputEvent },
     WindowChanged(ui.WindowInfo),
     PtyReady(u64),
     Tick,
     PollTheme,
     NewTab,
     CloseTab(u64),
-    CloseActiveTab,
+    CloseActivePane,
+    SplitPane(SplitLayout),
+    FocusPaneById(u64),
+    NextPane,
+    PrevPane,
+    ToggleSplitLayout,
     SelectTab(u64),
     NextTab,
     PrevTab,
@@ -60,8 +89,10 @@ pub enum Msg {
     ReloadConfig,
     OpenContextMenu { x: f32, y: f32 },
     CloseContextMenu,
-    FocusPane,
-    Quit,
+    FocusActivePane,
+    RequestQuit,
+    CancelQuit,
+    ConfirmQuit,
 }
 
 pub struct AppState {
@@ -71,33 +102,115 @@ pub struct AppState {
     pub custom_cmd: Vec<str>,
     pub cfg: KittyConfig,
     pub cfg_stamp: (i64, i64),
+    pub font_specs: FontSpecs,
     pub font_size_pt: f32,
     pub metrics: ui.terminal.CellMetrics,
     pub win_w: f32,
     pub win_h: f32,
     pub scale: f32,
+    pub win_focused: bool,
     pub tabs: Vec<TabEntry>,
     pub active_idx: u64,
     pub next_tab_id: u64,
+    pub next_pane_id: u64,
     pub ctx_open: bool,
     pub ctx_x: f32,
     pub ctx_y: f32,
+    pub quit_confirm_open: bool,
     pub wheel_accum: f32,
     pub pending: Vec<HostCmd>,
 }
 
-priv fn active_tab_id(s: AppState) -> Option<u64> {
+priv fn active_pane_id(s: AppState) -> Option<u64> {
     if s.active_idx >= s.tabs.len() { return .None }
-    match s.tabs.get_view(s.active_idx) {
-        .Some(t) => .Some(t.id)
+    let .Some(tab) = s.tabs.get_view(s.active_idx) else { return .None }
+    if tab.active_pane_idx >= tab.panes.len() { return .None }
+    match tab.panes.get_view(tab.active_pane_idx) {
+        .Some(p) => .Some(p.id)
         .None => .None
     }
 }
 
-priv fn pane_height(s: AppState) -> f32 {
+priv fn find_pane_coords(tabs: Vec<TabEntry>, pane_id: u64) -> Option<(u64, u64)> {
+    for ti in 0..tabs.len() {
+        let .Some(t) = tabs.get_view(ti) else { continue }
+        for pi in 0..t.panes.len() {
+            let .Some(p) = t.panes.get_view(pi) else { continue }
+            if p.id == pane_id {
+                return .Some((ti, pi))
+            }
+        }
+    }
+    .None
+}
+
+priv fn tab_index_by_id(tabs: Vec<TabEntry>, tab_id: u64) -> Option<u64> {
+    for i in 0..tabs.len() {
+        let .Some(t) = tabs.get_view(i) else { continue }
+        if t.id == tab_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tab_display_title(t: TabEntry) -> str {
+    if t.active_pane_idx < t.panes.len() {
+        if t.panes.get_view(t.active_pane_idx) is .Some(p) {
+            if !p.title.is_empty() { return p.title.clone() }
+        }
+    }
+    "bash"
+}
+
+priv fn live_pane_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for ti in 0..s.tabs.len() {
+        let .Some(t) = s.tabs.get_view(ti) else { continue }
+        for pi in 0..t.panes.len() {
+            let .Some(p) = t.panes.get_view(pi) else { continue }
+            if !p.exited { n += 1u64 }
+        }
+    }
+    n
+}
+
+priv fn has_active_animations(s: AppState) -> bool {
+    for ti in 0..s.tabs.len() {
+        let .Some(t) = s.tabs.get_view(ti) else { continue }
+        for pi in 0..t.panes.len() {
+            let .Some(p) = t.panes.get_view(pi) else { continue }
+            if p.pane.next_animation_deadline_ns() is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pane_area_height(s: AppState) -> f32 {
     let tab_h: f32 = if s.tabs.len() > 1u64 { TAB_BAR_H } else { 0.0 }
     let h = s.win_h - tab_h
     if h < 48.0 { 48.0 } else { h }
+}
+
+priv fn pane_dims_for(win_w: f32, area_h: f32, layout: SplitLayout, count: u64) -> (f32, f32) {
+    let n = if count == 0u64 { 1u64 } else { count }
+    if n == 1u64 {
+        return (win_w, area_h)
+    }
+    let nf = n.to_f32()
+    let sep = (n - 1u64).to_f32()
+    match layout {
+        .Columns => {
+            let pw = (win_w - sep) / nf
+            let ph = area_h - 2.0
+            (if pw < 48.0 { 48.0 } else { pw }, if ph < 48.0 { 48.0 } else { ph })
+        }
+        .Rows => {
+            let pw = win_w
+            let ph = (area_h - sep) / nf - 2.0
+            (if pw < 48.0 { 48.0 } else { pw }, if ph < 48.0 { 48.0 } else { ph })
+        }
+    }
 }
 
 priv fn clamp_f(v: f32, lo: f32, hi: f32) -> f32 {
@@ -120,17 +233,49 @@ priv fn theme_kind_for(cfg: KittyConfig) -> ui.terminal.ThemeKind {
     if cfg.colors.is_dark { ui.terminal.ThemeKind.Dark } else { ui.terminal.ThemeKind.Light }
 }
 
-priv fn apply_cfg_to_pane(mut pane: ui.terminal.PaneState, cfg: KittyConfig, metrics: ui.terminal.CellMetrics, font_size_pt: f32) {
+priv fn apply_cfg_to_pane(
+    mut pane: ui.terminal.PaneState,
+    cfg: KittyConfig,
+    metrics: ui.terminal.CellMetrics,
+    font_size_pt: f32,
+    is_active: bool,
+    multi_pane: bool,
+) {
     pane.set_custom_theme(cfg.colors.term_theme.clone(), theme_kind_for(cfg))
     pane.selection_fg_override = cfg.colors.selection_fg
     pane.set_metrics(metrics, font_size_pt)
     pane.mono_face = FACE_TERM_REG
     pane.bold_face = FACE_TERM_BOLD
-    pane.italic_face = FACE_TERM_REG
-    pane.bold_italic_face = FACE_TERM_BOLD
+    pane.italic_face = FACE_TERM_ITALIC
+    pane.bold_italic_face = FACE_TERM_BOLD_ITALIC
+    pane.cursor_blink_enabled = cfg.cursor_blink
+    pane.copy_on_select = cfg.copy_on_select
+    pane.bg_alpha = cfg.background_opacity
+    pane.dim_alpha = if multi_pane && !is_active { 1.0 - cfg.inactive_text_alpha } else { 0.0 }
+    pane.term.primary.cursor.shape = cfg.cursor_shape
+    pane.term.primary.cursor.blink = cfg.cursor_blink
+    pane.focused = is_active
 }
 
-priv fn make_tab_entry(
+priv fn sync_tab_pane_focus(mut s: AppState) {
+    for ti in 0..s.tabs.len() {
+        let multi = s.tabs[ti].panes.len() > 1u64
+        let tab_active = ti == s.active_idx && s.win_focused
+        let active_pi = s.tabs[ti].active_pane_idx
+        for pi in 0..s.tabs[ti].panes.len() {
+            let is_act = tab_active && pi == active_pi
+            s.tabs[ti].panes[pi].pane.focused = is_act
+            s.tabs[ti].panes[pi].pane.dim_alpha = if multi && pi != active_pi {
+                1.0 - s.cfg.inactive_text_alpha
+            } else {
+                0.0
+            }
+            s.tabs[ti].panes[pi].pane.dirty = true
+        }
+    }
+}
+
+priv fn make_pane_slot(
     id: u64,
     cwd: str,
     cfg: KittyConfig,
@@ -138,7 +283,9 @@ priv fn make_tab_entry(
     font_size_pt: f32,
     pane_w: f32,
     pane_h: f32,
-) -> TabEntry {
+    is_active: bool,
+    multi_pane: bool,
+) -> PaneSlot {
     let grid = metrics.grid_for(pane_w, pane_h)
     let pane = ui.terminal.PaneState.with_scrollback(
         grid.rows,
@@ -147,9 +294,8 @@ priv fn make_tab_entry(
         cfg.scrollback_lines,
         ui.terminal.HostPlatform.current(),
     )
-    apply_cfg_to_pane(mut pane, cfg, metrics, font_size_pt)
-    pane.focused = true
-    TabEntry {
+    apply_cfg_to_pane(mut pane, cfg, metrics, font_size_pt, is_active, multi_pane)
+    PaneSlot {
         id: id,
         title: "bash",
         cwd: cwd.clone(),
@@ -160,12 +306,34 @@ priv fn make_tab_entry(
     }
 }
 
+priv fn make_tab_entry(
+    tab_id: u64,
+    pane_id: u64,
+    cwd: str,
+    cfg: KittyConfig,
+    metrics: ui.terminal.CellMetrics,
+    font_size_pt: f32,
+    pane_w: f32,
+    pane_h: f32,
+) -> TabEntry {
+    let slot = make_pane_slot(pane_id, cwd, cfg, metrics, font_size_pt, pane_w, pane_h, true, false)
+    TabEntry {
+        id: tab_id,
+        layout: .Columns,
+        panes: [move slot],
+        active_pane_idx: 0u64,
+    }
+}
+
 priv fn shell(s: AppState, mut sh: ui.app.Shell<Win, Msg>) {
     let title = if !s.custom_title.is_empty() {
         s.custom_title.clone()
     } else if s.active_idx < s.tabs.len() {
         match s.tabs.get_view(s.active_idx) {
-            .Some(t) => if t.title.is_empty() { "BloodTerm" } else { t.title.clone() }
+            .Some(t) => {
+                let tt = tab_display_title(t.to_owned())
+                if tt.is_empty() { "BloodTerm" } else { tt }
+            }
             .None => "BloodTerm"
         }
     } else {
@@ -184,26 +352,31 @@ priv fn shell(s: AppState, mut sh: ui.app.Shell<Win, Msg>) {
         },
     )
     sh.on_change { info => Msg.WindowChanged(info) }
-    sh.on_close(.Quit)
-    sh.on_quit(.Quit)
+    sh.on_close(.RequestQuit)
+    sh.on_quit(.RequestQuit)
 
-    // Register every live PTY fd for instant kernel poll() wakeup (zero polling CPU).
-    for i in 0..s.tabs.len() {
-        let .Some(t) = s.tabs.get_view(i) else { continue }
-        if !t.exited {
-            if t.raw_fd is .Some(fd) {
-                sh.fd(fd, Msg.PtyReady(t.id))
+    // Register every live PTY fd across all tabs and split panes for instant kernel poll() wakeup.
+    for ti in 0..s.tabs.len() {
+        let .Some(t) = s.tabs.get_view(ti) else { continue }
+        for pi in 0..t.panes.len() {
+            let .Some(p) = t.panes.get_view(pi) else { continue }
+            if !p.exited {
+                if p.raw_fd is .Some(fd) {
+                    sh.fd(fd, Msg.PtyReady(p.id))
+                }
             }
         }
     }
 
-    // Cursor blink & scrollback compression timer + 1s live Kitty theme watcher.
-    sh.every("term_tick", std.time.millis(250), .Tick)
+    // Pause cursor-blink ticks when window is unfocused and idle (zero wasted wakeups).
+    if s.win_focused || has_active_animations(s) {
+        sh.every("term_tick", std.time.millis(250), .Tick)
+    }
     sh.every("theme_watch", std.time.seconds(1), .PollTheme)
 }
 
 // ---------------------------------------------------------------------------
-// View (Pure Edge-to-Edge Terminal + Optional Kitty Tab Bar + Context Menu)
+// View (Edge-to-Edge Terminal + Split Panes + Optional Tab Bar + Overlays)
 // ---------------------------------------------------------------------------
 
 priv struct CtxRowSpec {
@@ -253,12 +426,35 @@ priv fn draw_context_menu(s: AppState, mut v: ui.View<Msg>) {
     if !s.ctx_open { return }
     let colors = s.cfg.colors
     let vp = v.vp()
-    let menu_w: f32 = 220.0
+    let menu_w: f32 = 240.0
     let left = clamp_f(s.ctx_x, 4.0, vp.w - menu_w - 8.0)
-    let top = clamp_f(s.ctx_y, 4.0, vp.h - 290.0)
+    let top = clamp_f(s.ctx_y, 4.0, vp.h - 350.0)
     let has_sel = if s.active_idx < s.tabs.len() {
         match s.tabs.get_view(s.active_idx) {
-            .Some(t) => t.pane.selection is .Some(_)
+            .Some(t) => if t.active_pane_idx < t.panes.len() {
+                match t.panes.get_view(t.active_pane_idx) {
+                    .Some(p) => p.pane.selection is .Some(_)
+                    .None => false
+                }
+            } else {
+                false
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+    let can_split = if s.active_idx < s.tabs.len() {
+        match s.tabs.get_view(s.active_idx) {
+            .Some(t) => t.panes.len() < MAX_PANES_PER_TAB
+            .None => false
+        }
+    } else {
+        false
+    }
+    let has_splits = if s.active_idx < s.tabs.len() {
+        match s.tabs.get_view(s.active_idx) {
+            .Some(t) => t.panes.len() > 1u64
             .None => false
         }
     } else {
@@ -296,8 +492,13 @@ priv fn draw_context_menu(s: AppState, mut v: ui.View<Msg>) {
                 draw_ctx_row(mut v, CtxRowSpec { key: "m_fd", label: "Find…", shortcut: "Ctrl+Shift+F", disabled: false }, colors, .OpenFind)
                 draw_ctx_row(mut v, CtxRowSpec { key: "m_cl", label: "Clear Scrollback", shortcut: "", disabled: false }, colors, .ClearScrollback)
                 draw_ctx_sep(mut v, "s2", colors)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_sv", label: "Split Right", shortcut: "Ctrl+Shift+Enter", disabled: !can_split }, colors, .SplitPane(.Columns))
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_sh", label: "Split Down", shortcut: "Ctrl+Shift+E", disabled: !can_split }, colors, .SplitPane(.Rows))
+                if has_splits {
+                    draw_ctx_row(mut v, CtxRowSpec { key: "m_sl", label: "Toggle Split Layout", shortcut: "Ctrl+Shift+L", disabled: false }, colors, .ToggleSplitLayout)
+                }
                 draw_ctx_row(mut v, CtxRowSpec { key: "m_nt", label: "New Tab", shortcut: "Ctrl+Shift+T", disabled: false }, colors, .NewTab)
-                draw_ctx_row(mut v, CtxRowSpec { key: "m_ct", label: "Close Tab", shortcut: "Ctrl+Shift+W", disabled: false }, colors, .CloseActiveTab)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_ct", label: if has_splits { "Close Pane" } else { "Close Tab" }, shortcut: "Ctrl+Shift+W", disabled: false }, colors, .CloseActivePane)
                 draw_ctx_sep(mut v, "s3", colors)
                 draw_ctx_row(mut v, CtxRowSpec { key: "m_zi", label: "Increase Font Size", shortcut: "Ctrl+Shift++", disabled: false }, colors, .ZoomIn)
                 draw_ctx_row(mut v, CtxRowSpec { key: "m_zo", label: "Decrease Font Size", shortcut: "Ctrl+Shift+-", disabled: false }, colors, .ZoomOut)
@@ -309,7 +510,88 @@ priv fn draw_context_menu(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_quit_confirm(s: AppState, mut v: ui.View<Msg>) {
+    if !s.quit_confirm_open { return }
+    let colors = s.cfg.colors
+    let fg = ui.terminal.srgb_to_ui(colors.term_theme.fg, 1.0)
+    let muted = fg.with_alpha(0.72)
+    let count = live_pane_count(s)
+    let subtitle = if count == 1u64 {
+        "1 active terminal process is still running."
+    } else {
+        "$count active terminal processes are still running."
+    }
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55))
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(colors.inactive_tab_bg)
+        border: .Some(colors.active_border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 20.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.55
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(fg)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(muted)
+    })
+    let cancel_st = v.style(ui.Style {
+        bg: .Some(colors.tab_bar_bg)
+        hover_bg: .Some(colors.active_tab_bg)
+        border: .Some(colors.inactive_border)
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xc93b3bu32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0xe04a4au32, 1.0))
+        radius: 5.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let btn_txt = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+    })
+
+    v.stack("quit_overlay", ui.Box.fill()) { mut v =>
+        v.row("q_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+            v.on_click(.CancelQuit)
+        }
+        v.col("q_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("q_card", ui.Box { style: card_st, w: .Fixed { pt: 340.0 }, h: .Hug, gap: 10.0 }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelQuit)
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmQuit)
+                v.text("qt", "Close BloodTerm?", title_st)
+                v.text("qb", subtitle, body_st)
+                v.row("q_btns", ui.Box { w: .Fill, justify: .End, gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.row("q_no", ui.Box { style: cancel_st, w: .Hug }) { mut v =>
+                        v.on_click(.CancelQuit)
+                        v.text("l", "Cancel", body_st)
+                    }
+                    v.row("q_yes", ui.Box { style: close_st, w: .Hug }) { mut v =>
+                        v.on_click(.ConfirmQuit)
+                        v.text("l", "Close Window", btn_txt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>, at_top: bool) {
     if s.tabs.len() <= 1u64 { return }
     let colors = s.cfg.colors
     let bar_st = v.style(ui.Style {
@@ -319,14 +601,18 @@ priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
     let div_st = v.style(ui.Style { bg: .Some(colors.inactive_border.with_alpha(0.65)) })
 
     v.col("tabbar_wrap", ui.Box { gap: 0.0 }) { mut v =>
-        v.rect("tb_line", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        if !at_top {
+            v.rect("tb_line", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        }
         v.row("tabbar", ui.Box { style: bar_st, h: .Fixed { pt: TAB_BAR_H - 1.0 }, align: .Center, gap: 3.0 }) { mut v =>
             for i in 0..s.tabs.len() {
                 let .Some(t) = s.tabs.get_view(i) else { continue }
                 let is_active = i == s.active_idx
                 let tid = t.id
                 let num = i + 1u64
-                let lbl = "$num: ${trim_tab_title(t.title.clone(), 18)}"
+                let raw_title = tab_display_title(t.to_owned())
+                let pane_badge = if t.panes.len() > 1u64 { " [${t.panes.len()}]" } else { "" }
+                let lbl = "$num: ${trim_tab_title(raw_title, 18)}$pane_badge"
                 let tab_st = v.style(ui.Style {
                     bg: .Some(if is_active { colors.active_tab_bg } else { colors.inactive_tab_bg })
                     hover_bg: .Some(if is_active { colors.active_tab_bg } else { colors.active_tab_bg.with_alpha(0.55) })
@@ -367,6 +653,32 @@ priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
                 v.text("pt", "+", plus_txt)
             }
         }
+        if at_top {
+            v.rect("tb_line", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        }
+    }
+}
+
+priv fn draw_single_pane(
+    slot: PaneSlot,
+    is_active: bool,
+    multi: bool,
+    colors: KittyThemeColors,
+    bg_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let pid = slot.id
+    let accent_st = v.style(ui.Style {
+        bg: .Some(if is_active { colors.active_border } else { colors.inactive_border.with_alpha(0.45) })
+    })
+    v.col("pane_$pid", ui.Box { w: .Fill, h: .Fill, style: bg_st, gap: 0.0 }) { mut v =>
+        if multi {
+            v.rect("bar", ui.Box { style: accent_st, w: .Fill, h: .Fixed { pt: 2.0 } })
+        }
+        ui.terminal.view_pane(slot.pane, mut v)
+    }
+    v.on_input_masked(ui.InputMask.all()) { move ev =>
+        ui.Reply.Send(Msg.PaneInput { pane_id: pid, ev: move ev })
     }
 }
 
@@ -375,25 +687,53 @@ pub fn draw(_win: Win, s: AppState, mut v: ui.View<Msg>) {
 }
 
 pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
-    let bg = ui.terminal.srgb_to_ui(s.cfg.colors.term_theme.bg, 1.0)
+    let bg = ui.terminal.srgb_to_ui(s.cfg.colors.term_theme.bg, s.cfg.background_opacity)
     let root_st = v.style(ui.Style { bg: .Some(bg) })
+    let sep_st = v.style(ui.Style { bg: .Some(s.cfg.colors.inactive_border) })
+    let tab_at_top = s.cfg.tab_bar_edge == .Top
 
     v.stack("app_stack", ui.Box.fill()) { mut v =>
         v.col("root", ui.Box { h: .Fill, style: root_st, gap: 0.0 }) { mut v =>
-            v.col("term_host", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-                if s.active_idx < s.tabs.len() {
-                    let .Some(tab) = s.tabs.get_view(s.active_idx) else { return }
-                    ui.terminal.view_pane(tab.pane, mut v)
-                }
-            }
-            v.on_input_masked(ui.InputMask.all()) { move ev =>
-                ui.Reply.Send(Msg.TermInput(move ev))
+            if tab_at_top {
+                draw_tab_bar(s, mut v, true)
             }
 
-            draw_tab_bar(s, mut v)
+            v.col("term_host", ui.Box { w: .Fill, h: .Fill, style: root_st, gap: 0.0 }) { mut v =>
+                if s.active_idx < s.tabs.len() {
+                    let .Some(tab) = s.tabs.get_view(s.active_idx) else { return }
+                    let n = tab.panes.len()
+                    let multi = n > 1u64
+                    if tab.layout == .Columns {
+                        v.row("split_host", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                            for pi in 0..n {
+                                if pi > 0u64 {
+                                    v.rect("sep_$pi", ui.Box { style: sep_st, w: .Fixed { pt: 1.0 }, h: .Fill })
+                                }
+                                let .Some(p) = tab.panes.get_view(pi) else { continue }
+                                draw_single_pane(p.to_owned(), pi == tab.active_pane_idx, multi, s.cfg.colors, root_st, mut v)
+                            }
+                        }
+                    } else {
+                        v.col("split_host", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                            for pi in 0..n {
+                                if pi > 0u64 {
+                                    v.rect("sep_$pi", ui.Box { style: sep_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+                                }
+                                let .Some(p) = tab.panes.get_view(pi) else { continue }
+                                draw_single_pane(p.to_owned(), pi == tab.active_pane_idx, multi, s.cfg.colors, root_st, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !tab_at_top {
+                draw_tab_bar(s, mut v, false)
+            }
         }
 
         draw_context_menu(s, mut v)
+        draw_quit_confirm(s, mut v)
     }
 }
 
@@ -401,64 +741,112 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
 // Pure MVU Update
 // ---------------------------------------------------------------------------
 
-priv fn term_focus_id() -> ui.Id {
-    ui.key("app_stack").child("root").child("term_host")
+priv fn pane_focus_id(pane_id: u64) -> ui.Id {
+    ui.key("app_stack")
+        .child("root")
+        .child("term_host")
+        .child("split_host")
+        .child("pane_$pane_id")
+}
+
+priv fn focus_active_pane(s: AppState, mut cmds: ui.Cmds<Msg>) {
+    if active_pane_id(s) is .Some(pid) {
+        cmds.focus(pane_focus_id(pid))
+    }
+}
+
+priv fn active_cwd(s: AppState) -> str {
+    if s.active_idx < s.tabs.len() {
+        if s.tabs.get_view(s.active_idx) is .Some(t) {
+            if t.active_pane_idx < t.panes.len() {
+                if t.panes.get_view(t.active_pane_idx) is .Some(p) {
+                    if !p.cwd.is_empty() { return p.cwd.clone() }
+                }
+            }
+        }
+    }
+    s.init_cwd.clone()
 }
 
 priv fn push_new_tab(mut s: AppState, mut cmds: ui.Cmds<Msg>, program: str, args: Vec<str>) {
-    let cwd = if s.active_idx < s.tabs.len() {
-        match s.tabs.get_view(s.active_idx) {
-            .Some(t) => if t.cwd.is_empty() { s.init_cwd.clone() } else { t.cwd.clone() }
-            .None => s.init_cwd.clone()
-        }
-    } else {
-        s.init_cwd.clone()
-    }
-    let id = s.next_tab_id
+    let cwd = active_cwd(s)
+    let tab_id = s.next_tab_id
     s.next_tab_id += 1u64
-    let entry = make_tab_entry(id, cwd, s.cfg, s.metrics, s.font_size_pt, s.win_w, pane_height(s))
+    let pane_id = s.next_pane_id
+    s.next_pane_id += 1u64
+    let entry = make_tab_entry(tab_id, pane_id, cwd, s.cfg, s.metrics, s.font_size_pt, s.win_w, pane_area_height(s))
     s.tabs.push(move entry)
     s.active_idx = s.tabs.len() - 1u64
     s.ctx_open = false
-    s.pending.push(.SpawnTab { id: id, cwd: cwd, program: program.clone(), args: args.clone() })
+    sync_tab_pane_focus(mut s)
+    s.pending.push(.SpawnPane { id: pane_id, cwd: cwd, program: program.clone(), args: args.clone() })
     if s.tabs.len() == 2u64 {
         s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
     }
-    cmds.focus(term_focus_id())
+    focus_active_pane(s, mut cmds)
 }
 
-priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) {
-    let .Some(tid) = active_tab_id(s) else { return }
+priv fn split_active_tab(mut s: AppState, layout: SplitLayout, mut cmds: ui.Cmds<Msg>) {
+    if s.active_idx >= s.tabs.len() { return }
+    let ti = s.active_idx
+    if s.tabs[ti].panes.len() >= MAX_PANES_PER_TAB { return }
+    let cwd = active_cwd(s)
+    let pane_id = s.next_pane_id
+    s.next_pane_id += 1u64
+    if s.tabs[ti].panes.len() == 1u64 {
+        s.tabs[ti].layout = layout
+    }
+    let next_count = s.tabs[ti].panes.len() + 1u64
+    let (pw, ph) = pane_dims_for(s.win_w, pane_area_height(s), s.tabs[ti].layout, next_count)
+    let slot = make_pane_slot(pane_id, cwd, s.cfg, s.metrics, s.font_size_pt, pw, ph, true, true)
+    s.tabs[ti].panes.push(move slot)
+    s.tabs[ti].active_pane_idx = s.tabs[ti].panes.len() - 1u64
+    s.ctx_open = false
+    sync_tab_pane_focus(mut s)
+    s.pending.push(.SpawnPane { id: pane_id, cwd: cwd, program: "", args: [] })
+    s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
+    focus_active_pane(s, mut cmds)
+}
+
+priv fn handle_pane_input(mut s: AppState, pane_id: u64, move ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) {
+    let .Some((ti, pi)) = find_pane_coords(s.tabs, pane_id) else { return }
     let mods = vt_mods_from_ui(ev.mods)
 
     match move ev.kind {
         .Focus => {
-            s.pending.push(.SendInput { id: tid, input: .Focus(true) })
+            s.tabs[ti].active_pane_idx = pi
+            sync_tab_pane_focus(mut s)
+            s.pending.push(.SendInput { id: pane_id, input: .Focus(true) })
         }
         .Blur => {
-            s.pending.push(.SendInput { id: tid, input: .Focus(false) })
+            s.pending.push(.SendInput { id: pane_id, input: .Focus(false) })
         }
         .Composing { text, caret } => {
-            s.pending.push(.SendInput { id: tid, input: .Preedit { text: move text, cursor: caret } })
+            s.pending.push(.SendInput { id: pane_id, input: .Preedit { text: move text, cursor: caret } })
         }
         .Text { text } => {
+            if s.quit_confirm_open { return }
             s.ctx_open = false
-            // If Alt is held on a single scalar, send as Alt+Key chord for readline/vim.
             if ev.mods.opt && !ev.mods.cmd {
                 if single_char_scalar(text) is .Some(sc) {
                     s.pending.push(.SendInput {
-                        id: tid,
+                        id: pane_id,
                         input: .Key(vt.KeyEvent { key: .Char(sc), mods: mods, action: .Press, text: "" }),
                     })
                     return
                 }
             }
             s.pending.push(.SendInput {
-                id: tid,
+                id: pane_id,
                 input: .Commit { text: move text, composed: false, repeat: false },
             })
         }
         .Key { key, repeat } => {
+            if s.quit_confirm_open {
+                if key is .Escape { cmds.send(.CancelQuit) }
+                if key is .Enter { cmds.send(.ConfirmQuit) }
+                return
+            }
             if s.ctx_open && key is .Escape {
                 s.ctx_open = false
                 return
@@ -466,9 +854,14 @@ priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.
             s.ctx_open = false
             match match_shortcut(key, ev.mods) {
                 .NewTab => { cmds.send(.NewTab); return }
-                .CloseTab => { cmds.send(.CloseActiveTab); return }
+                .ClosePane => { cmds.send(.CloseActivePane); return }
                 .NextTab => { cmds.send(.NextTab); return }
                 .PrevTab => { cmds.send(.PrevTab); return }
+                .SplitVertical => { cmds.send(.SplitPane(.Columns)); return }
+                .SplitHorizontal => { cmds.send(.SplitPane(.Rows)); return }
+                .NextPane => { cmds.send(.NextPane); return }
+                .PrevPane => { cmds.send(.PrevPane); return }
+                .ToggleSplitLayout => { cmds.send(.ToggleSplitLayout); return }
                 .Copy => { cmds.send(.CopySelection); return }
                 .Paste => { cmds.send(.PasteClipboard); return }
                 .OpenFind => { cmds.send(.OpenFind); return }
@@ -477,29 +870,15 @@ priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.
                 .ZoomReset => { cmds.send(.ZoomReset); return }
                 .ReloadConfig => { cmds.send(.ReloadConfig); return }
                 .ScrollPageUp => {
-                    let rows: i64 = if s.active_idx < s.tabs.len() {
-                        match s.tabs.get_view(s.active_idx) {
-                            .Some(t) => t.pane.snap.size.rows.to_i64()
-                            .None => 20
-                        }
-                    } else {
-                        20
-                    }
+                    let rows = s.tabs[ti].panes[pi].pane.snap.size.rows.to_i64()
                     let delta = if rows > 2 { rows - 2 } else { 1 }
-                    s.pending.push(.SendInput { id: tid, input: .Scroll { delta_lines: delta, mods: vt.KeyMods {}, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 } })
+                    s.pending.push(.SendInput { id: pane_id, input: .Scroll { delta_lines: delta, mods: vt.KeyMods {}, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 } })
                     return
                 }
                 .ScrollPageDown => {
-                    let rows: i64 = if s.active_idx < s.tabs.len() {
-                        match s.tabs.get_view(s.active_idx) {
-                            .Some(t) => t.pane.snap.size.rows.to_i64()
-                            .None => 20
-                        }
-                    } else {
-                        20
-                    }
+                    let rows = s.tabs[ti].panes[pi].pane.snap.size.rows.to_i64()
                     let delta = if rows > 2 { -(rows - 2) } else { -1 }
-                    s.pending.push(.SendInput { id: tid, input: .Scroll { delta_lines: delta, mods: vt.KeyMods {}, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 } })
+                    s.pending.push(.SendInput { id: pane_id, input: .Scroll { delta_lines: delta, mods: vt.KeyMods {}, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 } })
                     return
                 }
                 .None => {}
@@ -507,21 +886,16 @@ priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.
             if vt_key_from_ui(key) is .Some(vk) {
                 let act = if repeat { vt.KeyAction.Repeat } else { vt.KeyAction.Press }
                 s.pending.push(.SendInput {
-                    id: tid,
+                    id: pane_id,
                     input: .Key(vt.KeyEvent { key: vk, mods: mods, action: act, text: "" }),
                 })
             }
         }
         .Down { button, clicks } => {
-            cmds.focus(term_focus_id())
-            let mouse_captured = if s.active_idx < s.tabs.len() {
-                match s.tabs.get_view(s.active_idx) {
-                    .Some(t) => t.pane.term.modes.mouse_tracking != .None
-                    .None => false
-                }
-            } else {
-                false
-            }
+            s.tabs[ti].active_pane_idx = pi
+            sync_tab_pane_focus(mut s)
+            cmds.focus(pane_focus_id(pane_id))
+            let mouse_captured = s.tabs[ti].panes[pi].pane.term.modes.mouse_tracking != .None
             if button is .Right && (!mouse_captured || ev.mods.shift) {
                 s.ctx_open = true
                 s.ctx_x = ev.rect.x + ev.x
@@ -529,17 +903,10 @@ priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.
                 return
             }
             s.ctx_open = false
-            let size = if s.active_idx < s.tabs.len() {
-                match s.tabs.get_view(s.active_idx) {
-                    .Some(t) => t.pane.snap.size
-                    .None => vt.GridSize.new(24u64, 80u64)
-                }
-            } else {
-                vt.GridSize.new(24u64, 80u64)
-            }
+            let size = s.tabs[ti].panes[pi].pane.snap.size
             let (col, row) = s.metrics.hit_cell(ev.x, ev.y, size)
             s.pending.push(.SendInput {
-                id: tid,
+                id: pane_id,
                 input: .PointerDown {
                     button: vt_button_from_ui(button),
                     col: col,
@@ -552,32 +919,18 @@ priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.
             })
         }
         .Move => {
-            let size = if s.active_idx < s.tabs.len() {
-                match s.tabs.get_view(s.active_idx) {
-                    .Some(t) => t.pane.snap.size
-                    .None => vt.GridSize.new(24u64, 80u64)
-                }
-            } else {
-                vt.GridSize.new(24u64, 80u64)
-            }
+            let size = s.tabs[ti].panes[pi].pane.snap.size
             let (col, row) = s.metrics.hit_cell(ev.x, ev.y, size)
             s.pending.push(.SendInput {
-                id: tid,
+                id: pane_id,
                 input: .PointerMove { col: col, row: row, x_pt: ev.x, y_pt: ev.y, mods: mods },
             })
         }
         .Up { button } => {
-            let size = if s.active_idx < s.tabs.len() {
-                match s.tabs.get_view(s.active_idx) {
-                    .Some(t) => t.pane.snap.size
-                    .None => vt.GridSize.new(24u64, 80u64)
-                }
-            } else {
-                vt.GridSize.new(24u64, 80u64)
-            }
+            let size = s.tabs[ti].panes[pi].pane.snap.size
             let (col, row) = s.metrics.hit_cell(ev.x, ev.y, size)
             s.pending.push(.SendInput {
-                id: tid,
+                id: pane_id,
                 input: .PointerUp {
                     button: vt_button_from_ui(button),
                     col: col,
@@ -603,17 +956,10 @@ priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.
             }
             let delta = lines_f.to_i64()
             if delta != 0 {
-                let size = if s.active_idx < s.tabs.len() {
-                    match s.tabs.get_view(s.active_idx) {
-                        .Some(t) => t.pane.snap.size
-                        .None => vt.GridSize.new(24u64, 80u64)
-                    }
-                } else {
-                    vt.GridSize.new(24u64, 80u64)
-                }
+                let size = s.tabs[ti].panes[pi].pane.snap.size
                 let (col, row) = s.metrics.hit_cell(ev.x, ev.y, size)
                 s.pending.push(.SendInput {
-                    id: tid,
+                    id: pane_id,
                     input: .Scroll { delta_lines: delta, mods: mods, col: col, row: row, x_pt: ev.x, y_pt: ev.y },
                 })
             }
@@ -624,17 +970,24 @@ priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.
 
 pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .TermInput(ev) => handle_term_input(mut s, move ev, mut cmds)
+        .PaneInput { pane_id, ev } => handle_pane_input(mut s, pane_id, move ev, mut cmds)
         .WindowChanged(info) => {
-            let changed = (info.w > 0.0 && info.w != s.win_w) || (info.h > 0.0 && info.h != s.win_h)
+            let size_changed = (info.w > 0.0 && info.w != s.win_w) || (info.h > 0.0 && info.h != s.win_h)
+            let scale_changed = info.scale > 0.0 && info.scale != s.scale
             if info.w > 0.0 { s.win_w = info.w }
             if info.h > 0.0 { s.win_h = info.h }
             if info.scale > 0.0 { s.scale = info.scale }
-            if changed {
+            if s.win_focused != info.focused {
+                s.win_focused = info.focused
+                sync_tab_pane_focus(mut s)
+            }
+            if scale_changed {
+                s.pending.push(.ApplyFont { size_pt: s.font_size_pt })
+            } else if size_changed {
                 s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
             }
             if info.focused {
-                cmds.focus(term_focus_id())
+                focus_active_pane(s, mut cmds)
             }
         }
         .PtyReady(id) => {
@@ -653,17 +1006,61 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.ctx_open = false
             s.pending.push(.CloseTab { id: id })
         }
-        .CloseActiveTab => {
+        .CloseActivePane => {
             s.ctx_open = false
-            if active_tab_id(s) is .Some(id) {
-                s.pending.push(.CloseTab { id: id })
+            if active_pane_id(s) is .Some(pid) {
+                s.pending.push(.ClosePane { id: pid })
+            }
+        }
+        .SplitPane(layout) => {
+            split_active_tab(mut s, layout, mut cmds)
+        }
+        .FocusPaneById(pid) => {
+            if find_pane_coords(s.tabs, pid) is .Some((ti, pi)) {
+                s.active_idx = ti
+                s.tabs[ti].active_pane_idx = pi
+                s.ctx_open = false
+                sync_tab_pane_focus(mut s)
+                focus_active_pane(s, mut cmds)
+            }
+        }
+        .NextPane => {
+            if s.active_idx < s.tabs.len() {
+                let n = s.tabs[s.active_idx].panes.len()
+                if n > 1u64 {
+                    s.tabs[s.active_idx].active_pane_idx = (s.tabs[s.active_idx].active_pane_idx + 1u64) % n
+                    s.ctx_open = false
+                    sync_tab_pane_focus(mut s)
+                    focus_active_pane(s, mut cmds)
+                }
+            }
+        }
+        .PrevPane => {
+            if s.active_idx < s.tabs.len() {
+                let n = s.tabs[s.active_idx].panes.len()
+                if n > 1u64 {
+                    let cur = s.tabs[s.active_idx].active_pane_idx
+                    s.tabs[s.active_idx].active_pane_idx = if cur == 0u64 { n - 1u64 } else { cur - 1u64 }
+                    s.ctx_open = false
+                    sync_tab_pane_focus(mut s)
+                    focus_active_pane(s, mut cmds)
+                }
+            }
+        }
+        .ToggleSplitLayout => {
+            if s.active_idx < s.tabs.len() && s.tabs[s.active_idx].panes.len() > 1u64 {
+                s.tabs[s.active_idx].layout = if s.tabs[s.active_idx].layout == .Columns { .Rows } else { .Columns }
+                s.ctx_open = false
+                s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
+                focus_active_pane(s, mut cmds)
             }
         }
         .SelectTab(ix) => {
             if ix < s.tabs.len() {
                 s.active_idx = ix
                 s.ctx_open = false
-                cmds.focus(term_focus_id())
+                sync_tab_pane_focus(mut s)
+                focus_active_pane(s, mut cmds)
             }
         }
         .NextTab => {
@@ -671,7 +1068,8 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if n > 1u64 {
                 s.active_idx = (s.active_idx + 1u64) % n
                 s.ctx_open = false
-                cmds.focus(term_focus_id())
+                sync_tab_pane_focus(mut s)
+                focus_active_pane(s, mut cmds)
             }
         }
         .PrevTab => {
@@ -679,31 +1077,32 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if n > 1u64 {
                 s.active_idx = if s.active_idx == 0u64 { n - 1u64 } else { s.active_idx - 1u64 }
                 s.ctx_open = false
-                cmds.focus(term_focus_id())
+                sync_tab_pane_focus(mut s)
+                focus_active_pane(s, mut cmds)
             }
         }
         .CopySelection => {
             s.ctx_open = false
-            if active_tab_id(s) is .Some(tid) {
-                s.pending.push(.SendInput { id: tid, input: .Copy })
+            if active_pane_id(s) is .Some(pid) {
+                s.pending.push(.SendInput { id: pid, input: .Copy })
             }
         }
         .PasteClipboard => {
             s.ctx_open = false
-            if active_tab_id(s) is .Some(tid) {
-                s.pending.push(.RequestClipboardPaste { id: tid })
+            if active_pane_id(s) is .Some(pid) {
+                s.pending.push(.RequestClipboardPaste { id: pid })
             }
         }
         .OpenFind => {
             s.ctx_open = false
-            if active_tab_id(s) is .Some(tid) {
-                s.pending.push(.SendInput { id: tid, input: .OpenFind })
+            if active_pane_id(s) is .Some(pid) {
+                s.pending.push(.SendInput { id: pid, input: .OpenFind })
             }
         }
         .ClearScrollback => {
             s.ctx_open = false
-            if active_tab_id(s) is .Some(tid) {
-                s.pending.push(.ClearScrollback { id: tid })
+            if active_pane_id(s) is .Some(pid) {
+                s.pending.push(.ClearScrollback { id: pid })
             }
         }
         .ZoomIn => {
@@ -734,17 +1133,32 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .CloseContextMenu => {
             s.ctx_open = false
-            cmds.focus(term_focus_id())
+            focus_active_pane(s, mut cmds)
         }
-        .FocusPane => {
-            cmds.focus(term_focus_id())
+        .FocusActivePane => {
+            focus_active_pane(s, mut cmds)
         }
-        .Quit => cmds.quit()
+        .RequestQuit => {
+            if s.cfg.confirm_close && live_pane_count(s) > 0u64 && !s.quit_confirm_open {
+                s.ctx_open = false
+                s.quit_confirm_open = true
+            } else {
+                cmds.quit()
+            }
+        }
+        .CancelQuit => {
+            s.quit_confirm_open = false
+            focus_active_pane(s, mut cmds)
+        }
+        .ConfirmQuit => {
+            s.quit_confirm_open = false
+            cmds.quit()
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Host Side-Effect Engine (PTYs, Clipboard, Font Metrics, Media Sync)
+// Host Side-Effect Engine (PTYs, Clipboard, 4-Face Font Metrics, Media Sync)
 // ---------------------------------------------------------------------------
 
 priv fn close_all_ptys(move ptys: Vec<PtySlot>)
@@ -779,14 +1193,6 @@ priv fn take_pty_slot(mut ptys: Vec<PtySlot>, id: u64) -> Option<PtySlot> {
         ptys.push_linear(move slot)
     }
     move found
-}
-
-priv fn tab_index_by_id(tabs: Vec<TabEntry>, id: u64) -> Option<u64> {
-    for i in 0..tabs.len() {
-        let .Some(t) = tabs.get_view(i) else { continue }
-        if t.id == id { return .Some(i) }
-    }
-    .None
 }
 
 priv fn launch_url_detached(url: str, cwd: str)
@@ -837,11 +1243,67 @@ priv fn read_clipboard(mut r: ui.app.Runner<Win, Msg>) -> Option<str>
     out
 }
 
-priv fn measure_font_metrics(mut r: ui.app.Runner<Win, Msg>, family: str, size_pt: f32, pad_pt: f32, scale: f32) -> ui.terminal.CellMetrics
+priv fn fc_match_font_file(pattern: str) -> Option<str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.Command {
+        program: "fc-match",
+        args: ["--format=%{file}", pattern.clone()],
+        cwd: "/",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 1_500_000_000,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+    }
+    let p = out.stdout.trim()
+    if !p.is_empty() && p.starts_with("/") {
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn resolve_font_specs(cfg: KittyConfig) -> FontSpecs
+    needs { std.sys.Process }
+{
+    let reg = cfg.font_family.clone()
+    let bold = if !cfg.bold_font.is_empty() && cfg.bold_font != "auto" {
+        cfg.bold_font.clone()
+    } else {
+        reg.clone()
+    }
+    let italic = if !cfg.italic_font.is_empty() && cfg.italic_font != "auto" {
+        cfg.italic_font.clone()
+    } else {
+        fc_match_font_file("$reg:slant=italic") ?? reg.clone()
+    }
+    let bold_italic = if !cfg.bold_italic_font.is_empty() && cfg.bold_italic_font != "auto" {
+        cfg.bold_italic_font.clone()
+    } else {
+        fc_match_font_file("$reg:weight=bold:slant=italic") ?? bold.clone()
+    }
+    FontSpecs {
+        regular: reg,
+        bold: bold,
+        italic: italic,
+        bold_italic: bold_italic,
+    }
+}
+
+priv fn register_font_specs(mut r: ui.app.Runner<Win, Msg>, specs: FontSpecs)
     needs { ui.WindowHost }
 {
-    r.font(FACE_TERM_REG, family, 0u8)
-    r.font(FACE_TERM_BOLD, family, 3u8)
+    r.font(FACE_TERM_REG, specs.regular, 0u8)
+    r.font(FACE_TERM_BOLD, specs.bold, 3u8)
+    r.font(FACE_TERM_ITALIC, specs.italic, 0u8)
+    r.font(FACE_TERM_BOLD_ITALIC, specs.bold_italic, 3u8)
+}
+
+priv fn measure_font_metrics(mut r: ui.app.Runner<Win, Msg>, specs: FontSpecs, size_pt: f32, pad_pt: f32, scale: f32) -> ui.terminal.CellMetrics
+    needs { ui.WindowHost }
+{
+    register_font_specs(mut r, specs)
 
     let cw: f32 = size_pt * 0.60
     let ascent: f32 = size_pt * 1.05
@@ -849,7 +1311,7 @@ priv fn measure_font_metrics(mut r: ui.app.Runner<Win, Msg>, family: str, size_p
     let ch: f32 = ascent + descent
 
     let _ = r.with_window(.Main) { mut win =>
-        let w10 = win.measure_text("MMMMMMMMMM", size_pt, 0u8, family)
+        let w10 = win.measure_text("MMMMMMMMMM", size_pt, 0u8, specs.regular)
         if std.f32.is_finite(w10) && w10 > 10.0 {
             cw = w10 / 10.0
         }
@@ -882,7 +1344,7 @@ priv fn process_actions(
     mut r: ui.app.Runner<Win, Msg>,
     mut s: AppState,
     mut ptys: Vec<PtySlot>,
-    tab_id: u64,
+    pane_id: u64,
     move actions: Vec<ui.terminal.PaneAction>,
 )
     needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process }
@@ -891,19 +1353,19 @@ priv fn process_actions(
         let act = actions.get(i) catch { NotFound => continue }
         match move act {
             .SendBytes(bytes) => {
-                if take_pty_slot(mut ptys, tab_id) is .Some(slot) {
+                if take_pty_slot(mut ptys, pane_id) is .Some(slot) {
                     let sent = try { slot.session.send(bytes.view_of())? }
                     if sent.is_err() {
                         let PtySlot { id: _, session } = move slot
                         let _ = ui.terminal.LocalSession.close(move session)
-                        s.pending.push(.CloseTab { id: tab_id })
+                        s.pending.push(.ClosePane { id: pane_id })
                     } else {
                         ptys.push_linear(move slot)
                     }
                 }
             }
             .ResizePty { size, pixels } => {
-                if take_pty_slot(mut ptys, tab_id) is .Some(slot) {
+                if take_pty_slot(mut ptys, pane_id) is .Some(slot) {
                     let resized = try { slot.session.resize(size, pixels)? }
                     if resized.is_err() {
                         // PTY may have exited concurrently; EOF drain handles teardown.
@@ -917,16 +1379,13 @@ priv fn process_actions(
             .RequestPaste => {
                 if read_clipboard(mut r) is .Some(clip) {
                     if !clip.is_empty() {
-                        s.pending.push(.SendInput { id: tab_id, input: .Paste(move clip) })
+                        s.pending.push(.SendInput { id: pane_id, input: .Paste(move clip) })
                     }
                 }
             }
             .OpenLink(target) => {
-                let cwd = match tab_index_by_id(s.tabs, tab_id) {
-                    .Some(ix) => match s.tabs.get_view(ix) {
-                        .Some(t) => t.cwd.clone()
-                        .None => s.init_cwd.clone()
-                    }
+                let cwd = match find_pane_coords(s.tabs, pane_id) {
+                    .Some((ti, pi)) => s.tabs[ti].panes[pi].cwd.clone()
                     .None => s.init_cwd.clone()
                 }
                 match move target {
@@ -935,17 +1394,17 @@ priv fn process_actions(
                 }
             }
             .TitleChanged(title) => {
-                if tab_index_by_id(s.tabs, tab_id) is .Some(ix) {
+                if find_pane_coords(s.tabs, pane_id) is .Some((ti, pi)) {
                     if !title.is_empty() {
-                        s.tabs[ix].title = title
+                        s.tabs[ti].panes[pi].title = title
                     }
                 }
             }
             .CwdChanged(cwd) => {
-                if tab_index_by_id(s.tabs, tab_id) is .Some(ix) {
+                if find_pane_coords(s.tabs, pane_id) is .Some((ti, pi)) {
                     let clean = ui.terminal.strip_file_uri_cwd(cwd)
                     if !clean.is_empty() {
-                        s.tabs[ix].cwd = clean
+                        s.tabs[ti].panes[pi].cwd = clean
                     }
                 }
             }
@@ -954,20 +1413,22 @@ priv fn process_actions(
     }
 }
 
-priv fn spawn_pty_for_tab(
+priv fn spawn_pty_for_pane(
     mut s: AppState,
     mut ptys: Vec<PtySlot>,
-    id: u64,
+    pane_id: u64,
     cwd: str,
     program: str,
     args: Vec<str>,
 )
     needs { std.sys.Env, pty.PtySys, std.os.Libc }
 {
-    let .Some(ix) = tab_index_by_id(s.tabs, id) else { return }
-    let size = s.tabs[ix].pane.snap.size
+    let .Some((ti, pi)) = find_pane_coords(s.tabs, pane_id) else { return }
+    let size = s.tabs[ti].panes[pi].pane.snap.size
     let prog = if !program.is_empty() {
         program.clone()
+    } else if !s.cfg.shell.is_empty() {
+        s.cfg.shell.clone()
     } else {
         std.sys.Env.var("SHELL") ?? "/usr/bin/bash"
     }
@@ -982,7 +1443,7 @@ priv fn spawn_pty_for_tab(
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
         ("TERM_PROGRAM", "bloodterm"),
-        ("TERM_PROGRAM_VERSION", "0.1.0"),
+        ("TERM_PROGRAM_VERSION", "0.2.0"),
     ]
 
     let spawned = try {
@@ -991,44 +1452,43 @@ priv fn spawn_pty_for_tab(
     match move spawned {
         .Ok(sess) => {
             let raw_fd = sess.wait_handle().as_raw_fd()
-            s.tabs[ix].raw_fd = raw_fd
-            ptys.push_linear(PtySlot { id: id, session: move sess })
+            s.tabs[ti].panes[pi].raw_fd = raw_fd
+            ptys.push_linear(PtySlot { id: pane_id, session: move sess })
         }
         .Err(_) => {
-            s.tabs[ix].exited = true
+            s.tabs[ti].panes[pi].exited = true
             let err_msg = std.bytes.of_str("\r\n[bloodterm] failed to spawn shell\r\n")
             let acts: Vec<ui.terminal.PaneAction> = []
-            s.tabs[ix].pane.feed(err_msg.view_of(), std.perf.now_ns(), mut acts)
+            s.tabs[ti].panes[pi].pane.feed(err_msg.view_of(), std.perf.now_ns(), mut acts)
         }
     }
 }
 
-priv fn drain_tab_pty(
+priv fn drain_pane_pty(
     mut r: ui.app.Runner<Win, Msg>,
     mut s: AppState,
     mut ptys: Vec<PtySlot>,
-    tab_id: u64,
+    pane_id: u64,
     limits: ui.terminal.KittyTransferLimits,
     mut scratch: std.bytes.Bytes,
 ) -> bool
     needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process, ui.terminal.KittyTransferSys }
 {
-    let .Some(ix) = tab_index_by_id(s.tabs, tab_id) else { return false }
-    let .Some(slot) = take_pty_slot(mut ptys, tab_id) else { return false }
+    let .Some((ti, pi)) = find_pane_coords(s.tabs, pane_id) else { return false }
+    let .Some(slot) = take_pty_slot(mut ptys, pane_id) else { return false }
 
     let changed = false
     let hit_eof = false
     let now_ns = std.perf.now_ns()
     let actions: Vec<ui.terminal.PaneAction> = []
 
-    // Drain up to 32 chunks (~2 MiB) per turn so massive outputs never freeze input.
     for _chunk in 0u64..32u64 {
         scratch.clear()
         let rd = try { slot.session.poll_read(mut scratch)? }
         match move rd {
             .Ok(.Ready(n)) => {
                 if n > 0u64 {
-                    s.tabs[ix].pane.feed_local_deferred(scratch.view_of(), now_ns, limits, mut actions)
+                    s.tabs[ti].panes[pi].pane.feed_local_deferred(scratch.view_of(), now_ns, limits, mut actions)
                     changed = true
                 }
             }
@@ -1051,39 +1511,76 @@ priv fn drain_tab_pty(
         }
     }
 
-    // Check password-input line mode (e.g., sudo / ssh password prompt).
     let lm = slot.session.line_mode()
-    s.tabs[ix].pane.set_password_input(lm.is_password_prompt())
+    s.tabs[ti].panes[pi].pane.set_password_input(lm.is_password_prompt())
 
     if hit_eof {
         let PtySlot { id: _, session } = move slot
         let _ = ui.terminal.LocalSession.close(move session)
-        s.tabs[ix].exited = true
-        s.tabs[ix].raw_fd = .None
-        s.pending.push(.CloseTab { id: tab_id })
+        s.tabs[ti].panes[pi].exited = true
+        s.tabs[ti].panes[pi].raw_fd = .None
+        s.pending.push(.ClosePane { id: pane_id })
         changed = true
     } else {
         ptys.push_linear(move slot)
     }
 
-    if s.tabs[ix].pane.has_pending_snapshot() {
-        s.tabs[ix].pane.flush_snapshot()
+    if s.tabs[ti].panes[pi].pane.has_pending_snapshot() {
+        s.tabs[ti].panes[pi].pane.flush_snapshot()
         changed = true
     }
 
     if !actions.is_empty() {
-        process_actions(mut r, mut s, mut ptys, tab_id, move actions)
+        process_actions(mut r, mut s, mut ptys, pane_id, move actions)
         changed = true
     }
 
-    if s.tabs[ix].pane.has_pending_media_sync() {
+    if s.tabs[ti].panes[pi].pane.has_pending_media_sync() {
         let _ = r.with_window(.Main) { mut win =>
-            s.tabs[ix].pane.sync_gpu_media(mut win)
+            s.tabs[ti].panes[pi].pane.sync_gpu_media(mut win)
         }
         changed = true
     }
 
     changed
+}
+
+priv fn close_pane_by_id(
+    mut r: ui.app.Runner<Win, Msg>,
+    mut s: AppState,
+    mut ptys: Vec<PtySlot>,
+    pane_id: u64,
+)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc }
+{
+    if take_pty_slot(mut ptys, pane_id) is .Some(slot) {
+        let PtySlot { id: _, session } = move slot
+        let _ = ui.terminal.LocalSession.kill_and_close(move session)
+    }
+    let .Some((ti, pi)) = find_pane_coords(s.tabs, pane_id) else { return }
+    let _ = r.with_window(.Main) { mut win =>
+        s.tabs[ti].panes[pi].pane.release_gpu_media(mut win)
+    }
+
+    let next_panes: Vec<PaneSlot> = []
+    for i in 0..s.tabs[ti].panes.len() {
+        let cur = s.tabs[ti].panes.get(i) catch { NotFound => continue }
+        if cur.id != pane_id {
+            next_panes.push(move cur)
+        }
+    }
+    if next_panes.is_empty() {
+        let tid = s.tabs[ti].id
+        close_tab_by_id(mut r, mut s, mut ptys, tid)
+        return
+    }
+
+    s.tabs[ti].panes = move next_panes
+    if s.tabs[ti].active_pane_idx >= s.tabs[ti].panes.len() {
+        s.tabs[ti].active_pane_idx = s.tabs[ti].panes.len() - 1u64
+    }
+    sync_tab_pane_focus(mut s)
+    s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
 }
 
 priv fn close_tab_by_id(
@@ -1094,14 +1591,18 @@ priv fn close_tab_by_id(
 )
     needs { ui.WindowHost, pty.PtySys, std.os.Libc }
 {
-    if take_pty_slot(mut ptys, tab_id) is .Some(slot) {
-        let PtySlot { id: _, session } = move slot
-        let _ = ui.terminal.LocalSession.kill_and_close(move session)
-    }
     let .Some(ix) = tab_index_by_id(s.tabs, tab_id) else { return }
-    let _ = r.with_window(.Main) { mut win =>
-        s.tabs[ix].pane.release_gpu_media(mut win)
+    for pi in 0..s.tabs[ix].panes.len() {
+        let pid = s.tabs[ix].panes[pi].id
+        if take_pty_slot(mut ptys, pid) is .Some(slot) {
+            let PtySlot { id: _, session } = move slot
+            let _ = ui.terminal.LocalSession.kill_and_close(move session)
+        }
+        let _ = r.with_window(.Main) { mut win =>
+            s.tabs[ix].panes[pi].pane.release_gpu_media(mut win)
+        }
     }
+
     let next_tabs: Vec<TabEntry> = []
     for i in 0..s.tabs.len() {
         let cur = s.tabs.get(i) catch { NotFound => continue }
@@ -1117,6 +1618,7 @@ priv fn close_tab_by_id(
     if s.active_idx >= s.tabs.len() {
         s.active_idx = s.tabs.len() - 1u64
     }
+    sync_tab_pane_focus(mut s)
     if s.tabs.len() == 1u64 {
         s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
     }
@@ -1133,14 +1635,19 @@ priv fn resize_all_tabs(
 {
     s.win_w = win_w
     s.win_h = win_h
-    let ph = pane_height(s)
+    let area_h = pane_area_height(s)
     let now_ns = std.perf.now_ns()
-    for i in 0..s.tabs.len() {
-        let tid = s.tabs[i].id
-        let actions: Vec<ui.terminal.PaneAction> = []
-        s.tabs[i].pane.handle_input(.Resize { width_pt: win_w, height_pt: ph }, now_ns, mut actions)
-        if !actions.is_empty() {
-            process_actions(mut r, mut s, mut ptys, tid, move actions)
+    for ti in 0..s.tabs.len() {
+        let layout = s.tabs[ti].layout
+        let count = s.tabs[ti].panes.len()
+        let (pw, ph) = pane_dims_for(win_w, area_h, layout, count)
+        for pi in 0..count {
+            let pid = s.tabs[ti].panes[pi].id
+            let actions: Vec<ui.terminal.PaneAction> = []
+            s.tabs[ti].panes[pi].pane.handle_input(.Resize { width_pt: pw, height_pt: ph }, now_ns, mut actions)
+            if !actions.is_empty() {
+                process_actions(mut r, mut s, mut ptys, pid, move actions)
+            }
         }
     }
 }
@@ -1158,10 +1665,17 @@ priv fn reload_live_config(
     if reset_font_size {
         s.font_size_pt = new_cfg.font_size
     }
-    s.metrics = measure_font_metrics(mut r, new_cfg.font_family, s.font_size_pt, new_cfg.padding_pt, s.scale)
+    let specs = resolve_font_specs(new_cfg)
+    s.metrics = measure_font_metrics(mut r, specs, s.font_size_pt, new_cfg.padding_pt, s.scale)
+    s.font_specs = move specs
     s.cfg = move new_cfg
-    for i in 0..s.tabs.len() {
-        apply_cfg_to_pane(mut s.tabs[i].pane, s.cfg, s.metrics, s.font_size_pt)
+    for ti in 0..s.tabs.len() {
+        let multi = s.tabs[ti].panes.len() > 1u64
+        let active_pi = s.tabs[ti].active_pane_idx
+        for pi in 0..s.tabs[ti].panes.len() {
+            let is_act = ti == s.active_idx && pi == active_pi && s.win_focused
+            apply_cfg_to_pane(mut s.tabs[ti].panes[pi].pane, s.cfg, s.metrics, s.font_size_pt, is_act, multi)
+        }
     }
     resize_all_tabs(mut r, mut s, mut ptys, s.win_w, s.win_h)
 }
@@ -1182,8 +1696,12 @@ priv fn flush_host_cmds(
     for i in 0..cmds.len() {
         let cmd = cmds.get(i) catch { NotFound => continue }
         match move cmd {
-            .SpawnTab { id, cwd, program, args } => {
-                spawn_pty_for_tab(mut s, mut ptys, id, cwd, program, args)
+            .SpawnPane { id, cwd, program, args } => {
+                spawn_pty_for_pane(mut s, mut ptys, id, cwd, program, args)
+                dirty = true
+            }
+            .ClosePane { id } => {
+                close_pane_by_id(mut r, mut s, mut ptys, id)
                 dirty = true
             }
             .CloseTab { id } => {
@@ -1191,14 +1709,14 @@ priv fn flush_host_cmds(
                 dirty = true
             }
             .DrainPty { id } => {
-                if drain_tab_pty(mut r, mut s, mut ptys, id, limits, mut scratch) {
+                if drain_pane_pty(mut r, mut s, mut ptys, id, limits, mut scratch) {
                     dirty = true
                 }
             }
             .SendInput { id, input } => {
-                if tab_index_by_id(s.tabs, id) is .Some(ix) {
+                if find_pane_coords(s.tabs, id) is .Some((ti, pi)) {
                     let actions: Vec<ui.terminal.PaneAction> = []
-                    s.tabs[ix].pane.handle_input(input, std.perf.now_ns(), mut actions)
+                    s.tabs[ti].panes[pi].pane.handle_input(input, std.perf.now_ns(), mut actions)
                     if !actions.is_empty() {
                         process_actions(mut r, mut s, mut ptys, id, move actions)
                     }
@@ -1212,9 +1730,9 @@ priv fn flush_host_cmds(
             .RequestClipboardPaste { id } => {
                 if read_clipboard(mut r) is .Some(clip) {
                     if !clip.is_empty() {
-                        if tab_index_by_id(s.tabs, id) is .Some(ix) {
+                        if find_pane_coords(s.tabs, id) is .Some((ti, pi)) {
                             let actions: Vec<ui.terminal.PaneAction> = []
-                            s.tabs[ix].pane.handle_input(.Paste(move clip), std.perf.now_ns(), mut actions)
+                            s.tabs[ti].panes[pi].pane.handle_input(.Paste(move clip), std.perf.now_ns(), mut actions)
                             if !actions.is_empty() {
                                 process_actions(mut r, mut s, mut ptys, id, move actions)
                             }
@@ -1224,9 +1742,14 @@ priv fn flush_host_cmds(
                 }
             }
             .ApplyFont { size_pt } => {
-                s.metrics = measure_font_metrics(mut r, s.cfg.font_family, size_pt, s.cfg.padding_pt, s.scale)
+                s.metrics = measure_font_metrics(mut r, s.font_specs, size_pt, s.cfg.padding_pt, s.scale)
                 for ti in 0..s.tabs.len() {
-                    apply_cfg_to_pane(mut s.tabs[ti].pane, s.cfg, s.metrics, size_pt)
+                    let multi = s.tabs[ti].panes.len() > 1u64
+                    let active_pi = s.tabs[ti].active_pane_idx
+                    for pi in 0..s.tabs[ti].panes.len() {
+                        let is_act = ti == s.active_idx && pi == active_pi && s.win_focused
+                        apply_cfg_to_pane(mut s.tabs[ti].panes[pi].pane, s.cfg, s.metrics, size_pt, is_act, multi)
+                    }
                 }
                 resize_all_tabs(mut r, mut s, mut ptys, s.win_w, s.win_h)
                 dirty = true
@@ -1244,34 +1767,36 @@ priv fn flush_host_cmds(
             }
             .Tick { now_ns } => {
                 for ti in 0..s.tabs.len() {
-                    let tid = s.tabs[ti].id
-                    let actions: Vec<ui.terminal.PaneAction> = []
-                    s.tabs[ti].pane.tick(now_ns, mut actions)
-                    if !actions.is_empty() {
-                        process_actions(mut r, mut s, mut ptys, tid, move actions)
-                        dirty = true
-                    }
-                    let (anim_changed, _) = s.tabs[ti].anim.step_visible(
-                        mut s.tabs[ti].pane.term,
-                        s.tabs[ti].pane.media.draws.view_of(),
-                        now_ns,
-                    )
-                    if anim_changed {
-                        if s.tabs[ti].pane.has_pending_media_sync() {
-                            let _ = r.with_window(.Main) { mut win =>
-                                s.tabs[ti].pane.sync_gpu_media(mut win)
-                            }
+                    for pi in 0..s.tabs[ti].panes.len() {
+                        let pid = s.tabs[ti].panes[pi].id
+                        let actions: Vec<ui.terminal.PaneAction> = []
+                        s.tabs[ti].panes[pi].pane.tick(now_ns, mut actions)
+                        if !actions.is_empty() {
+                            process_actions(mut r, mut s, mut ptys, pid, move actions)
+                            dirty = true
                         }
-                        dirty = true
-                    }
-                    if s.tabs[ti].pane.dirty {
-                        dirty = true
+                        let (anim_changed, _) = s.tabs[ti].panes[pi].anim.step_visible(
+                            mut s.tabs[ti].panes[pi].pane.term,
+                            s.tabs[ti].panes[pi].pane.media.draws.view_of(),
+                            now_ns,
+                        )
+                        if anim_changed {
+                            if s.tabs[ti].panes[pi].pane.has_pending_media_sync() {
+                                let _ = r.with_window(.Main) { mut win =>
+                                    s.tabs[ti].panes[pi].pane.sync_gpu_media(mut win)
+                                }
+                            }
+                            dirty = true
+                        }
+                        if s.tabs[ti].panes[pi].pane.dirty {
+                            dirty = true
+                        }
                     }
                 }
             }
             .ClearScrollback { id } => {
-                if tab_index_by_id(s.tabs, id) is .Some(ix) {
-                    s.tabs[ix].pane.clear_scrollback()
+                if find_pane_coords(s.tabs, id) is .Some((ti, pi)) {
+                    s.tabs[ti].panes[pi].pane.clear_scrollback()
                     dirty = true
                 }
             }
@@ -1337,6 +1862,7 @@ priv fn run_app() -> u8
     let opts = parse_cli_args(std.os.args(), pwd)
     let cfg = load_kitty_config(home)
     let stamp = config_mtime_stamp(home)
+    let font_specs = resolve_font_specs(cfg)
     let font_pt = cfg.font_size
     let init_metrics = ui.terminal.CellMetrics {
         cell_w: font_pt * 0.60,
@@ -1350,7 +1876,7 @@ priv fn run_app() -> u8
     let init_w: f32 = 680.0
     let init_h: f32 = 460.0
 
-    let first_tab = make_tab_entry(1u64, opts.dir, cfg, init_metrics, font_pt, init_w, init_h)
+    let first_tab = make_tab_entry(1u64, 1u64, opts.dir, cfg, init_metrics, font_pt, init_w, init_h)
     let state = AppState {
         home: home,
         init_cwd: opts.dir.clone(),
@@ -1358,17 +1884,21 @@ priv fn run_app() -> u8
         custom_cmd: opts.cmd,
         cfg: move cfg,
         cfg_stamp: stamp,
+        font_specs: move font_specs,
         font_size_pt: font_pt,
         metrics: init_metrics,
         win_w: init_w,
         win_h: init_h,
         scale: 1.5,
+        win_focused: true,
         tabs: [move first_tab],
         active_idx: 0u64,
         next_tab_id: 2u64,
+        next_pane_id: 2u64,
         ctx_open: false,
         ctx_x: 80.0,
         ctx_y: 80.0,
+        quit_confirm_open: false,
         wheel_accum: 0.0,
         pending: [],
     }
@@ -1382,8 +1912,7 @@ priv fn run_app() -> u8
 
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
-    r.font(FACE_TERM_REG, state.cfg.font_family, 0u8)
-    r.font(FACE_TERM_BOLD, state.cfg.font_family, 3u8)
+    register_font_specs(mut r, state.font_specs)
 
     let opened = false
     while r.next(mut state, shell, draw, on) {
@@ -1393,8 +1922,8 @@ priv fn run_app() -> u8
             }
             if r.is_open(.Main) {
                 opened = true
-                state.metrics = measure_font_metrics(mut r, state.cfg.font_family, state.font_size_pt, state.cfg.padding_pt, state.scale)
-                apply_cfg_to_pane(mut state.tabs[0].pane, state.cfg, state.metrics, state.font_size_pt)
+                state.metrics = measure_font_metrics(mut r, state.font_specs, state.font_size_pt, state.cfg.padding_pt, state.scale)
+                apply_cfg_to_pane(mut state.tabs[0].panes[0].pane, state.cfg, state.metrics, state.font_size_pt, true, false)
                 resize_all_tabs(mut r, mut state, mut ptys, state.win_w, state.win_h)
                 let (prog, prog_args): (str, Vec<str>) = if !state.custom_cmd.is_empty() {
                     let p0 = state.custom_cmd.get_cloned(0) ?? ""
@@ -1407,8 +1936,8 @@ priv fn run_app() -> u8
                 } else {
                     ("", [])
                 }
-                spawn_pty_for_tab(mut state, mut ptys, 1u64, state.init_cwd.clone(), prog, prog_args)
-                let _ = r.send(mut state, .Main, .FocusPane, |mut s, move m, mut c| on(mut s, move m, mut c))
+                spawn_pty_for_pane(mut state, mut ptys, 1u64, state.init_cwd.clone(), prog, prog_args)
+                let _ = r.send(mut state, .Main, .FocusActivePane, |mut s, move m, mut c| on(mut s, move m, mut c))
                 r.invalidate(.Main)
             }
         }
@@ -1427,32 +1956,37 @@ pub fn main() -> u8 {
     }
 }
 
-test "renders single-tab, multi-tab, and context menu headlessly" {
+test "renders single pane, split panes, tabs, context menu, and quit confirm headlessly" {
     let cfg = default_kitty_config()
+    cfg.confirm_close = true
     let metrics = ui.terminal.CellMetrics.default_mono()
-    let t1 = make_tab_entry(1u64, "/root", cfg, metrics, 11.0, 680.0, 460.0)
-    let sample = std.bytes.of_str("\x1b[1;33mBloodTerm\x1b[0m ready\r\n$ ")
+    let t1 = make_tab_entry(1u64, 1u64, "/tmp", cfg, metrics, 11.0, 680.0, 460.0)
+    let sample = std.bytes.of_str("\x1b[1;33mBloodTerm\x1b[0m \x1b[3mitalic\x1b[0m ready\r\n$ ")
     let acts: Vec<ui.terminal.PaneAction> = []
-    t1.pane.feed(sample.view_of(), 0u64, mut acts)
+    t1.panes[0].pane.feed(sample.view_of(), 0u64, mut acts)
 
     let s = AppState {
-        home: "/root",
-        init_cwd: "/root",
+        home: "/tmp",
+        init_cwd: "/tmp",
         custom_title: "",
         custom_cmd: [],
         cfg: move cfg,
         cfg_stamp: (0, 0),
+        font_specs: FontSpecs { regular: "Adwaita Mono", bold: "Adwaita Mono", italic: "Adwaita Mono", bold_italic: "Adwaita Mono" },
         font_size_pt: 11.0,
         metrics: metrics,
         win_w: 680.0,
         win_h: 460.0,
         scale: 1.0,
+        win_focused: true,
         tabs: [move t1],
         active_idx: 0u64,
         next_tab_id: 2u64,
+        next_pane_id: 2u64,
         ctx_open: false,
         ctx_x: 100.0,
         ctx_y: 100.0,
+        quit_confirm_open: false,
         wheel_accum: 0.0,
         pending: [],
     }
@@ -1462,12 +1996,33 @@ test "renders single-tab, multi-tab, and context menu headlessly" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
 
     let cmds = ui.Cmds.new<Msg>()
+    // Split into 2 side-by-side panes, switch focus, toggle layout to Rows
+    on(mut s, .SplitPane(.Columns), mut cmds)
+    assert s.tabs[0].panes.len() == 2u64
+    assert s.tabs[0].active_pane_idx == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+    on(mut s, .PrevPane, mut cmds)
+    assert s.tabs[0].active_pane_idx == 0u64
+    on(mut s, .ToggleSplitLayout, mut cmds)
+    assert s.tabs[0].layout == .Rows
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+    // New tab + top tab bar + context menu + confirm close dialog
     on(mut s, .NewTab, mut cmds)
     assert s.tabs.len() == 2u64
+    s.cfg.tab_bar_edge = .Top
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
 
     on(mut s, .OpenContextMenu { x: 140.0, y: 120.0 }, mut cmds)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+    on(mut s, .RequestQuit, mut cmds)
+    assert s.quit_confirm_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+    on(mut s, .CancelQuit, mut cmds)
+    assert !s.quit_confirm_open
 }
 
 test "spawns real POSIX PTY and feeds output into PaneState" {

@@ -1,5 +1,11 @@
 namespace bloodterm
 
+@derive(Copy, Eq)
+pub enum TabBarEdge {
+    Bottom,
+    Top,
+}
+
 pub struct KittyThemeColors {
     pub term_theme: ui.terminal.Theme,
     pub selection_fg: Option<vt.Rgb>,
@@ -15,10 +21,20 @@ pub struct KittyThemeColors {
 
 pub struct KittyConfig {
     pub font_family: str = "Adwaita Mono",
+    pub bold_font: str = "auto",
+    pub italic_font: str = "auto",
+    pub bold_italic_font: str = "auto",
     pub font_size: f32 = 11.0,
     pub scrollback_lines: u64 = 5000,
     pub padding_pt: f32 = 6.0,
     pub confirm_close: bool = false,
+    pub cursor_shape: vt.CursorShape = .Block,
+    pub cursor_blink: bool = true,
+    pub copy_on_select: bool = false,
+    pub background_opacity: f32 = 1.0,
+    pub inactive_text_alpha: f32 = 0.78,
+    pub tab_bar_edge: TabBarEdge = .Bottom,
+    pub shell: str = "",
     pub colors: KittyThemeColors,
 }
 
@@ -79,10 +95,20 @@ pub fn default_kitty_colors() -> KittyThemeColors {
 pub fn default_kitty_config() -> KittyConfig {
     KittyConfig {
         font_family: "Adwaita Mono",
+        bold_font: "auto",
+        italic_font: "auto",
+        bold_italic_font: "auto",
         font_size: 11.0,
         scrollback_lines: 5000,
         padding_pt: 6.0,
         confirm_close: false,
+        cursor_shape: .Block,
+        cursor_blink: true,
+        copy_on_select: false,
+        background_opacity: 1.0,
+        inactive_text_alpha: 0.78,
+        tab_bar_edge: .Bottom,
+        shell: "",
         colors: default_kitty_colors(),
     }
 }
@@ -175,6 +201,15 @@ priv fn apply_kitty_conf_text(
             "font_family" => {
                 if val != "auto" { cfg.font_family = val }
             }
+            "bold_font" => {
+                cfg.bold_font = val
+            }
+            "italic_font" => {
+                cfg.italic_font = val
+            }
+            "bold_italic_font" => {
+                cfg.bold_italic_font = val
+            }
             "font_size" => {
                 let parsed = std.num.parse_f64(val) ?? 10.5
                 cfg.font_size = clamp_f32(parsed.to_f32(), 7.0, 32.0)
@@ -189,6 +224,44 @@ priv fn apply_kitty_conf_text(
             }
             "confirm_os_window_close" => {
                 cfg.confirm_close = val != "0" && val != "no" && val != "false"
+            }
+            "cursor_shape" => {
+                let lo = std.text.ascii_lower_str(val)
+                match lo {
+                    "beam" | "bar" => cfg.cursor_shape = .Bar
+                    "underline" => cfg.cursor_shape = .Underline
+                    "block" => cfg.cursor_shape = .Block
+                    _ => {}
+                }
+            }
+            "cursor_blink_interval" => {
+                let parsed = std.num.parse_f64(val) ?? 0.5
+                cfg.cursor_blink = parsed != 0.0
+            }
+            "copy_on_select" => {
+                let lo = std.text.ascii_lower_str(val)
+                cfg.copy_on_select = lo == "yes" || lo == "clipboard" || lo == "true" || lo == "1"
+            }
+            "background_opacity" => {
+                let parsed = std.num.parse_f64(val) ?? 1.0
+                cfg.background_opacity = clamp_f32(parsed.to_f32(), 0.25, 1.0)
+            }
+            "inactive_text_alpha" => {
+                let parsed = std.num.parse_f64(val) ?? 0.78
+                cfg.inactive_text_alpha = clamp_f32(parsed.to_f32(), 0.30, 1.0)
+            }
+            "tab_bar_edge" => {
+                let lo = std.text.ascii_lower_str(val)
+                if lo == "top" {
+                    cfg.tab_bar_edge = .Top
+                } else if lo == "bottom" {
+                    cfg.tab_bar_edge = .Bottom
+                }
+            }
+            "shell" => {
+                if val != "." && val != "auto" {
+                    cfg.shell = val
+                }
             }
             "background" => {
                 if parse_hex_color(val) is .Some(rgb) {
@@ -296,21 +369,30 @@ pub fn config_mtime_stamp(home: str) -> (i64, i64)
     (m1, m2)
 }
 
-test "loads kitty.conf and included current-theme.conf in MemFs" {
+test "loads kitty.conf, extended keys, and included current-theme.conf in MemFs" {
     provide { std.sys.MemFs() } {
-        std.sys.Fs.make_dir_all("/root/.config/kitty")?
+        std.sys.Fs.make_dir_all("/home/u/.config/kitty")?
         std.sys.write_text(
-            "/root/.config/kitty/kitty.conf",
+            "/home/u/.config/kitty/kitty.conf",
             """
             scrollback_lines 5000
             window_padding_width 6
             font_family      Adwaita Mono
+            italic_font      JetBrains Mono Italic
             font_size        10.5
+            cursor_shape     beam
+            cursor_blink_interval 0
+            copy_on_select   clipboard
+            background_opacity 0.92
+            inactive_text_alpha 0.65
+            tab_bar_edge     top
+            confirm_os_window_close 1
+            shell            /usr/bin/zsh
             include current-theme.conf
             """,
         )?
         std.sys.write_text(
-            "/root/.config/kitty/current-theme.conf",
+            "/home/u/.config/kitty/current-theme.conf",
             """
             background #0E0905
             foreground #F7E8D4
@@ -322,9 +404,18 @@ test "loads kitty.conf and included current-theme.conf in MemFs" {
             """,
         )?
 
-        let cfg = load_kitty_config("/root")
+        let cfg = load_kitty_config("/home/u")
         assert cfg.font_family == "Adwaita Mono"
+        assert cfg.italic_font == "JetBrains Mono Italic"
         assert cfg.scrollback_lines == 5000
+        assert cfg.cursor_shape == .Bar
+        assert !cfg.cursor_blink
+        assert cfg.copy_on_select
+        assert cfg.background_opacity > 0.90 && cfg.background_opacity < 0.95
+        assert cfg.inactive_text_alpha > 0.60 && cfg.inactive_text_alpha < 0.70
+        assert cfg.tab_bar_edge == .Top
+        assert cfg.confirm_close
+        assert cfg.shell == "/usr/bin/zsh"
         assert cfg.colors.term_theme.bg == vt.Rgb { r: 0x0eu8, g: 0x09u8, b: 0x05u8 }
         assert cfg.colors.term_theme.fg == vt.Rgb { r: 0xf7u8, g: 0xe8u8, b: 0xd4u8 }
         assert cfg.colors.term_theme.cursor == vt.Rgb { r: 0xffu8, g: 0x95u8, b: 0x00u8 }
@@ -332,7 +423,7 @@ test "loads kitty.conf and included current-theme.conf in MemFs" {
         assert cfg.colors.term_theme.ansi[4] == vt.Rgb { r: 0x4du8, g: 0xa6u8, b: 0xffu8 }
         assert cfg.colors.selection_fg == .Some(vt.Rgb { r: 255u8, g: 255u8, b: 255u8 })
         assert cfg.colors.is_dark
-        let st = config_mtime_stamp("/root")
+        let st = config_mtime_stamp("/home/u")
         assert st.0 >= 0 && st.1 >= 0
     }
 }

@@ -4,9 +4,14 @@ namespace bloodterm
 pub enum TermShortcut {
     None,
     NewTab,
-    CloseTab,
+    ClosePane,
     NextTab,
     PrevTab,
+    SplitVertical,
+    SplitHorizontal,
+    NextPane,
+    PrevPane,
+    ToggleSplitLayout,
     Copy,
     Paste,
     OpenFind,
@@ -39,17 +44,23 @@ pub fn match_shortcut(key: ui.KeyIn, mods: ui.Mods) -> TermShortcut {
             .Char { ch } => {
                 let lo = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
                 match lo {
-                    116u32 => return .NewTab        // Ctrl+Shift+T
-                    119u32 => return .CloseTab      // Ctrl+Shift+W
-                    99u32 => return .Copy           // Ctrl+Shift+C
-                    118u32 => return .Paste         // Ctrl+Shift+V
-                    102u32 => return .OpenFind      // Ctrl+Shift+F
-                    61u32 | 43u32 => return .ZoomIn // Ctrl+Shift+= / +
-                    45u32 | 95u32 => return .ZoomOut // Ctrl+Shift+- / _
-                    48u32 => return .ZoomReset      // Ctrl+Shift+0
+                    116u32 => return .NewTab            // Ctrl+Shift+T
+                    119u32 => return .ClosePane         // Ctrl+Shift+W
+                    99u32 => return .Copy               // Ctrl+Shift+C
+                    118u32 => return .Paste             // Ctrl+Shift+V
+                    102u32 => return .OpenFind          // Ctrl+Shift+F
+                    100u32 => return .SplitVertical     // Ctrl+Shift+D
+                    101u32 => return .SplitHorizontal   // Ctrl+Shift+E
+                    108u32 => return .ToggleSplitLayout // Ctrl+Shift+L
+                    93u32 | 125u32 => return .NextPane  // Ctrl+Shift+] / }
+                    91u32 | 123u32 => return .PrevPane  // Ctrl+Shift+[ / {
+                    61u32 | 43u32 => return .ZoomIn     // Ctrl+Shift+= / +
+                    45u32 | 95u32 => return .ZoomOut    // Ctrl+Shift+- / _
+                    48u32 => return .ZoomReset          // Ctrl+Shift+0
                     _ => {}
                 }
             }
+            .Enter => return .SplitVertical             // Ctrl+Shift+Enter (Kitty new_window)
             .Right => return .NextTab
             .Left => return .PrevTab
             .Tab => return .PrevTab
@@ -131,8 +142,14 @@ pub fn single_char_scalar(text: str) -> Option<u32> {
     }
 }
 
-test "maps Kitty Ctrl+Shift shortcuts and leaves Ctrl+C/D for shell" {
+test "maps Kitty Ctrl+Shift shortcuts including splits and leaves Ctrl+C/D for shell" {
     assert match_shortcut(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }) == .NewTab
+    assert match_shortcut(.Char { ch: 'w' }, ui.Mods { cmd: true, shift: true }) == .ClosePane
+    assert match_shortcut(.Enter, ui.Mods { cmd: true, shift: true }) == .SplitVertical
+    assert match_shortcut(.Char { ch: 'e' }, ui.Mods { cmd: true, shift: true }) == .SplitHorizontal
+    assert match_shortcut(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }) == .ToggleSplitLayout
+    assert match_shortcut(.Char { ch: ']' }, ui.Mods { cmd: true, shift: true }) == .NextPane
+    assert match_shortcut(.Char { ch: '[' }, ui.Mods { cmd: true, shift: true }) == .PrevPane
     assert match_shortcut(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }) == .Copy
     assert match_shortcut(.Char { ch: 'v' }, ui.Mods { cmd: true, shift: true }) == .Paste
     assert match_shortcut(.Char { ch: 'f' }, ui.Mods { cmd: true, shift: true }) == .OpenFind

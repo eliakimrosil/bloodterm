@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=BloodTerm
+GenericName=Terminal Emulator
+Comment=Native GPU terminal emulator written in Blood using your Kitty config
+Exec=bloodterm
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=false

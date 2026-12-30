@@ -7,3 +7,8 @@
 *.o
 *.obj
 /bloodterm
+/pkg/
+/src/
+*.pkg.tar.*
+*.tar.gz
+*.zip

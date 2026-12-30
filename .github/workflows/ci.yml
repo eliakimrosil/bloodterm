@@ -1,0 +1,53 @@
+name: CI (Linux x86_64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VER: 0.0.27
+      WGPU_VER: 29.0.1.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop & compiler dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config unzip curl ca-certificates \
+            libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libwayland-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev libvulkan-dev \
+            fontconfig fonts-dejavu-core
+
+      - name: Install Blood ${{ env.BLOOD_VER }} (linux-x86_64)
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/blood-${BLOOD_VER}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          echo "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Install wgpu-native ${{ env.WGPU_VER }} (linux-x86_64)
+        run: |
+          mkdir -p /tmp/wgpu
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v${WGPU_VER}/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  /tmp/wgpu.zip" | sha256sum -c -
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu
+          sudo mkdir -p /usr/local/include/webgpu /usr/local/lib
+          sudo cp -a /tmp/wgpu/include/webgpu/. /usr/local/include/webgpu/
+          sudo cp -a /tmp/wgpu/lib/libwgpu_native.so /usr/local/lib/
+          sudo ldconfig
+
+      - name: Check, lint, test, and build bloodterm
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test
+          blood build -o ./bloodterm
+          ldd ./bloodterm
