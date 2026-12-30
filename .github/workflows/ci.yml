@@ -41,11 +41,27 @@ jobs:
       - name: Install Linux desktop & compiler dependencies
         run: |
           sudo apt-get update
+          CLANG_VER=""
+          for v in 21 20 19; do
+            if apt-cache show "clang-$v" >/dev/null 2>&1 && apt-cache show "lld-$v" >/dev/null 2>&1; then
+              CLANG_VER="$v"
+              break
+            fi
+          done
+          if [ -z "$CLANG_VER" ]; then
+            echo "ERROR: Could not find clang >= 19 in apt repositories" >&2
+            exit 1
+          fi
+          echo "Selected Clang/LLD version: ${CLANG_VER}"
           sudo apt-get install -y --no-install-recommends \
-            clang lld pkg-config unzip curl ca-certificates \
+            "clang-${CLANG_VER}" "lld-${CLANG_VER}" pkg-config unzip curl ca-certificates \
             libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libwayland-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig1-dev libvulkan-dev \
             fontconfig fonts-dejavu-core
+          sudo ln -sf "/usr/bin/clang-${CLANG_VER}" /usr/local/bin/clang
+          sudo ln -sf "/usr/bin/ld.lld-${CLANG_VER}" /usr/local/bin/ld.lld
+          echo "BLOOD_CC=/usr/bin/clang-${CLANG_VER}" >> "$GITHUB_ENV"
+          clang --version
 
       - name: Install Blood ${{ env.BLOOD_VER }} (linux-${{ matrix.blood_arch }})
         run: |
