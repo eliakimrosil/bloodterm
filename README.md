@@ -38,11 +38,23 @@ bloodterm [--directory <dir> | -d <dir>] [--title <title> | -T <title>] [-e <cmd
 | `Ctrl+Shift+F5` | Reload `kitty.conf` and theme |
 | `Shift+PageUp` / `Shift+PageDown` | Scrollback page up / down |
 
-## Build & Test
+## Build & Test (Arch Linux `x86_64` & `aarch64`)
 
-Requires Blood (`0.0.27+`), Clang 19+, `lld`, `wgpu-native` v29, and Linux desktop libraries (`xcb`, `xcb-randr`, `xkbcommon`, `wayland-client`, `freetype`, `harfbuzz`, `fontconfig`).
+Requires Blood (`0.0.27+`, `linux-x86_64` with x86-64-v3/AVX2 or `linux-arm64`), Clang 16+, `lld`, `wgpu-native` v29, and Linux desktop libraries.
 
 ```bash
+# 1. Install Arch Linux dependencies (+ your Vulkan/OpenGL driver, e.g. mesa)
+sudo pacman -S clang lld libxcb libxkbcommon wayland freetype2 harfbuzz fontconfig xdg-utils
+
+# 2. Install Blood toolchain
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+# 3. Install wgpu-native v29 (linux-x86_64-release or linux-aarch64-release)
+#    Place lib/libwgpu_native.so in /usr/local/lib/ and include/webgpu/* in /usr/local/include/webgpu/,
+#    then run: sudo ldconfig
+
+# 4. Check, lint, test, and build
 blood check
 blood lint
 blood test

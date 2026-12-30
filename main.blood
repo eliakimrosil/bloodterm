@@ -1332,7 +1332,7 @@ priv fn parse_cli_args(args: Vec<str>, fallback_dir: str) -> CliOpts {
 priv fn run_app() -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc, ui.terminal.KittyTransferSys }
 {
-    let home = std.sys.Env.var("HOME") ?? "/root"
+    let home = std.sys.Env.var("HOME") ?? "/"
     let pwd = std.sys.Env.var("PWD") ?? home.clone()
     let opts = parse_cli_args(std.os.args(), pwd)
     let cfg = load_kitty_config(home)
@@ -1474,7 +1474,7 @@ test "spawns real POSIX PTY and feeds output into PaneState" {
     provide { pty.PtySys, std.os.Libc } {
         let size = vt.GridSize.new(24u64, 80u64)
         let args: [str; 1] = ["BLOODTERM_PTY_OK"]
-        let sess = ui.terminal.LocalSession.spawn("/usr/bin/echo", args, "/root", size)?
+        let sess = ui.terminal.LocalSession.spawn("/usr/bin/echo", args, "/tmp", size)?
         let pane = ui.terminal.PaneState.new(24u64, 80u64, .Dark)
         let buf = std.bytes.Bytes.with_capacity(4096u64)
         let acts: Vec<ui.terminal.PaneAction> = []
