@@ -13,7 +13,10 @@ priv const FACE_TERM_REG: u8 = 16u8
 priv const FACE_TERM_BOLD: u8 = 17u8
 priv const FACE_TERM_ITALIC: u8 = 18u8
 priv const FACE_TERM_BOLD_ITALIC: u8 = 19u8
-priv const TAB_BAR_H: f32 = 25.0
+priv const FACE_UI_REGULAR: u8 = 20u8
+priv const FACE_UI_MEDIUM: u8 = 21u8
+priv const FACE_UI_SEMIBOLD: u8 = 22u8
+priv const TAB_BAR_H: f32 = 30.0
 priv const MAX_PANES_PER_TAB: u64 = 4u64
 
 priv linear struct PtySlot {
@@ -26,6 +29,7 @@ pub struct FontSpecs {
     pub bold: str,
     pub italic: str,
     pub bold_italic: str,
+    pub ui_sans: str = "Adwaita Sans",
 }
 
 pub struct PaneSlot {
@@ -388,23 +392,23 @@ priv struct CtxRowSpec {
 
 priv fn draw_ctx_row(mut v: ui.View<Msg>, spec: CtxRowSpec, colors: KittyThemeColors, move msg: Msg) {
     let fg = ui.terminal.srgb_to_ui(colors.term_theme.fg, 1.0)
-    let muted = fg.with_alpha(0.55)
+    let muted = fg.with_alpha(0.62)
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: if spec.disabled { .None } else { .Some(colors.active_tab_bg) }
         radius: 4.0
-        pad: ui.Insets.xy(10.0, 5.0)
+        pad: ui.Insets.xy(11.0, 6.0)
         opacity: if spec.disabled { 0.38 } else { 1.0 }
     })
     let lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(13.0, FACE_UI_REGULAR)
         color: .Some(fg)
     })
     let sc_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(12.0, FACE_UI_REGULAR)
         color: .Some(muted)
     })
-    v.row(spec.key, ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+    v.row(spec.key, ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 18.0 }) { mut v =>
         if !spec.disabled {
             v.on_click(move msg)
         }
@@ -426,9 +430,9 @@ priv fn draw_context_menu(s: AppState, mut v: ui.View<Msg>) {
     if !s.ctx_open { return }
     let colors = s.cfg.colors
     let vp = v.vp()
-    let menu_w: f32 = 240.0
+    let menu_w: f32 = 264.0
     let left = clamp_f(s.ctx_x, 4.0, vp.w - menu_w - 8.0)
-    let top = clamp_f(s.ctx_y, 4.0, vp.h - 350.0)
+    let top = clamp_f(s.ctx_y, 4.0, vp.h - 380.0)
     let has_sel = if s.active_idx < s.tabs.len() {
         match s.tabs.get_view(s.active_idx) {
             .Some(t) => if t.active_pane_idx < t.panes.len() {
@@ -540,11 +544,11 @@ priv fn draw_quit_confirm(s: AppState, mut v: ui.View<Msg>) {
         shadow_alpha: 0.55
     })
     let title_st = v.style(ui.Style {
-        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(16.0, FACE_UI_SEMIBOLD)
         color: .Some(fg)
     })
     let body_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(14.0, FACE_UI_REGULAR)
         color: .Some(muted)
     })
     let cancel_st = v.style(ui.Style {
@@ -553,16 +557,20 @@ priv fn draw_quit_confirm(s: AppState, mut v: ui.View<Msg>) {
         border: .Some(colors.inactive_border)
         border_w: 1.0
         radius: 5.0
-        pad: ui.Insets.xy(12.0, 6.0)
+        pad: ui.Insets.xy(14.0, 7.0)
     })
     let close_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xc93b3bu32, 1.0))
         hover_bg: .Some(ui.Color.from_rgb(0xe04a4au32, 1.0))
         radius: 5.0
-        pad: ui.Insets.xy(12.0, 6.0)
+        pad: ui.Insets.xy(14.0, 7.0)
+    })
+    let cancel_txt = v.style(ui.Style {
+        font: ui.Font.sized(13.0, FACE_UI_MEDIUM)
+        color: .Some(fg)
     })
     let btn_txt = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(13.0, FACE_UI_SEMIBOLD)
         color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
     })
 
@@ -571,7 +579,7 @@ priv fn draw_quit_confirm(s: AppState, mut v: ui.View<Msg>) {
             v.on_click(.CancelQuit)
         }
         v.col("q_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("q_card", ui.Box { style: card_st, w: .Fixed { pt: 340.0 }, h: .Hug, gap: 10.0 }) { mut v =>
+            v.col("q_card", ui.Box { style: card_st, w: .Fixed { pt: 380.0 }, h: .Hug, gap: 12.0 }) { mut v =>
                 v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelQuit)
                 v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmQuit)
                 v.text("qt", "Close BloodTerm?", title_st)
@@ -579,7 +587,7 @@ priv fn draw_quit_confirm(s: AppState, mut v: ui.View<Msg>) {
                 v.row("q_btns", ui.Box { w: .Fill, justify: .End, gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.row("q_no", ui.Box { style: cancel_st, w: .Hug }) { mut v =>
                         v.on_click(.CancelQuit)
-                        v.text("l", "Cancel", body_st)
+                        v.text("l", "Cancel", cancel_txt)
                     }
                     v.row("q_yes", ui.Box { style: close_st, w: .Hug }) { mut v =>
                         v.on_click(.ConfirmQuit)
@@ -596,7 +604,7 @@ priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>, at_top: bool) {
     let colors = s.cfg.colors
     let bar_st = v.style(ui.Style {
         bg: .Some(colors.tab_bar_bg)
-        pad: ui.Insets.xy(4.0, 2.0)
+        pad: ui.Insets.xy(5.0, 3.0)
     })
     let div_st = v.style(ui.Style { bg: .Some(colors.inactive_border.with_alpha(0.65)) })
 
@@ -604,7 +612,7 @@ priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>, at_top: bool) {
         if !at_top {
             v.rect("tb_line", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
         }
-        v.row("tabbar", ui.Box { style: bar_st, h: .Fixed { pt: TAB_BAR_H - 1.0 }, align: .Center, gap: 3.0 }) { mut v =>
+        v.row("tabbar", ui.Box { style: bar_st, h: .Fixed { pt: TAB_BAR_H - 1.0 }, align: .Center, gap: 4.0 }) { mut v =>
             for i in 0..s.tabs.len() {
                 let .Some(t) = s.tabs.get_view(i) else { continue }
                 let is_active = i == s.active_idx
@@ -612,23 +620,23 @@ priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>, at_top: bool) {
                 let num = i + 1u64
                 let raw_title = tab_display_title(t.to_owned())
                 let pane_badge = if t.panes.len() > 1u64 { " [${t.panes.len()}]" } else { "" }
-                let lbl = "$num: ${trim_tab_title(raw_title, 18)}$pane_badge"
+                let lbl = "$num: ${trim_tab_title(raw_title, 24)}$pane_badge"
                 let tab_st = v.style(ui.Style {
                     bg: .Some(if is_active { colors.active_tab_bg } else { colors.inactive_tab_bg })
                     hover_bg: .Some(if is_active { colors.active_tab_bg } else { colors.active_tab_bg.with_alpha(0.55) })
                     radius: 4.0
-                    pad: ui.Insets.xy(9.0, 2.0)
+                    pad: ui.Insets.xy(11.0, 3.0)
                 })
                 let txt_st = v.style(ui.Style {
-                    font: ui.Font.sized(11.5, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                    font: ui.Font.sized(12.0, if is_active { FACE_UI_SEMIBOLD } else { FACE_UI_REGULAR })
                     color: .Some(if is_active { colors.active_tab_fg } else { colors.inactive_tab_fg })
                 })
-                v.row("tab_$tid", ui.Box { w: .Hug, h: .Fill, style: tab_st, align: .Center, gap: 6.0 }) { mut v =>
+                v.row("tab_$tid", ui.Box { w: .Hug, h: .Fill, style: tab_st, align: .Center, gap: 8.0 }) { mut v =>
                     v.on_click(Msg.SelectTab(i))
                     v.text("lbl", lbl, txt_st)
                     if is_active {
                         let x_st = v.style(ui.Style {
-                            font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                            font: ui.Font.sized(12.0, FACE_UI_REGULAR)
                             color: .Some(colors.active_tab_fg.with_alpha(0.75))
                         })
                         v.row("x_$tid", ui.Box { w: .Hug, align: .Center }) { mut v =>
@@ -642,10 +650,10 @@ priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>, at_top: bool) {
                 bg: .Some(ui.Color.clear())
                 hover_bg: .Some(colors.inactive_tab_bg)
                 radius: 4.0
-                pad: ui.Insets.xy(7.0, 2.0)
+                pad: ui.Insets.xy(8.0, 2.0)
             })
             let plus_txt = v.style(ui.Style {
-                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                font: ui.Font.sized(14.0, FACE_UI_MEDIUM)
                 color: .Some(colors.inactive_tab_fg)
             })
             v.row("tab_add", ui.Box { w: .Hug, h: .Fill, style: plus_st, align: .Center }) { mut v =>
@@ -1107,20 +1115,21 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ZoomIn => {
             s.ctx_open = false
-            let next = clamp_f(s.font_size_pt + 1.0, 7.0, 32.0)
+            let next = clamp_f(s.font_size_pt + 1.0, 9.0, 48.0)
             s.font_size_pt = next
             s.pending.push(.ApplyFont { size_pt: next })
         }
         .ZoomOut => {
             s.ctx_open = false
-            let next = clamp_f(s.font_size_pt - 1.0, 7.0, 32.0)
+            let next = clamp_f(s.font_size_pt - 1.0, 9.0, 48.0)
             s.font_size_pt = next
             s.pending.push(.ApplyFont { size_pt: next })
         }
         .ZoomReset => {
             s.ctx_open = false
-            s.font_size_pt = s.cfg.font_size
-            s.pending.push(.ApplyFont { size_pt: s.cfg.font_size })
+            let base = kitty_pt_to_px(s.cfg.font_size)
+            s.font_size_pt = base
+            s.pending.push(.ApplyFont { size_pt: base })
         }
         .ReloadConfig => {
             s.ctx_open = false
@@ -1243,12 +1252,40 @@ priv fn read_clipboard(mut r: ui.app.Runner<Win, Msg>) -> Option<str>
     out
 }
 
-priv fn fc_match_font_file(pattern: str) -> Option<str>
+priv fn fc_family_matches(matched_csv: str, want: str) -> bool {
+    let target = std.text.ascii_lower_str(want.trim())
+    if target.is_empty() { return false }
+    let parts = matched_csv.split(",")
+    for i in 0..parts.len() {
+        let got = std.text.ascii_lower_str((parts.get_cloned(i) ?? "").trim())
+        if got == target { return true }
+    }
+    false
+}
+
+priv fn fc_family_installed(family: str) -> bool
     needs { std.sys.Process }
 {
     let cmd = std.sys.Command {
         program: "fc-match",
-        args: ["--format=%{file}", pattern.clone()],
+        args: ["--format=%{family}", family.clone()],
+        cwd: "/",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 1_500_000_000,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false
+    }
+    fc_family_matches(out.stdout.trim(), family)
+}
+
+priv fn fc_match_font_file_for(pattern: str, expect_family: str) -> Option<str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.Command {
+        program: "fc-match",
+        args: ["--format=%{file}\n%{family}", pattern.clone()],
         cwd: "/",
         stdout: .Capture,
         stderr: .Null,
@@ -1257,37 +1294,147 @@ priv fn fc_match_font_file(pattern: str) -> Option<str>
     let out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
     }
-    let p = out.stdout.trim()
-    if !p.is_empty() && p.starts_with("/") {
-        return .Some(p)
+    let lines = out.stdout.lines()
+    let file = (lines.get_cloned(0) ?? "").trim()
+    let fam = (lines.get_cloned(1) ?? "").trim()
+    if file.is_empty() || !file.starts_with("/") { return .None }
+    if !expect_family.is_empty() && !fc_family_matches(fam, expect_family) {
+        return .None
     }
-    .None
+    .Some(file)
+}
+
+priv fn strip_ui_font_quotes(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1u64)
+        if (first == 39u8 && last == 39u8) || (first == 34u8 && last == 34u8) {
+            return s[1..s.len() - 1u64].clone().trim()
+        }
+    }
+    s
+}
+
+priv fn parse_desktop_sans_family(raw: str) -> str {
+    let s = strip_ui_font_quotes(raw)
+    if s.is_empty() { return "" }
+    let comma = s.find(",") catch { NotFound => s.len() }
+    let head = s[0..comma].clone().trim()
+    let parts = head.split(" ")
+    let end = parts.len()
+    while end > 1u64 {
+        let tok = std.text.ascii_lower_str((parts.get_cloned(end - 1u64) ?? "").trim())
+        let is_num = !tok.is_empty() && tok.byte(0) >= 48u8 && tok.byte(0) <= 57u8
+        let is_style = tok == "regular" || tok == "medium" || tok == "semibold" || tok == "bold" || tok == "light" || tok == "italic"
+        if is_num || is_style {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let out = ""
+    for i in 0..end {
+        let tok = (parts.get_cloned(i) ?? "").trim()
+        if tok.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(tok)
+    }
+    out
+}
+
+priv fn resolve_ui_sans_font() -> str
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.Command {
+        program: "gsettings",
+        args: ["get", "org.gnome.desktop.interface", "font-name"],
+        cwd: "/",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 1_000_000_000,
+    }
+    let gs_out: Option<str> = try {
+        .Some(std.sys.Process.run(cmd)?.stdout)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+    if gs_out is .Some(stdout) {
+        let fam = parse_desktop_sans_family(stdout)
+        if !fam.is_empty() && fc_family_installed(fam) {
+            return fam
+        }
+    }
+    let fallbacks: [str; 8] = [
+        "Adwaita Sans",
+        "Inter",
+        "Cantarell",
+        "Noto Sans",
+        "IBM Plex Sans",
+        "Ubuntu",
+        "Roboto",
+        "Liberation Sans",
+    ]
+    for cand in fallbacks {
+        if fc_family_installed(cand) {
+            return cand.clone()
+        }
+    }
+    "sans-serif"
 }
 
 priv fn resolve_font_specs(cfg: KittyConfig) -> FontSpecs
     needs { std.sys.Process }
 {
-    let reg = cfg.font_family.clone()
-    let bold = if !cfg.bold_font.is_empty() && cfg.bold_font != "auto" {
-        cfg.bold_font.clone()
+    let reg = ""
+    let want_reg = parse_kitty_font_spec(cfg.font_family)
+    if want_reg != "auto" && fc_family_installed(want_reg) {
+        reg = want_reg
+    }
+    if reg.is_empty() {
+        let mono_fallbacks: [str; 7] = [
+            "JetBrainsMono Nerd Font",
+            "Adwaita Mono",
+            "JetBrains Mono",
+            "Cascadia Mono",
+            "Fira Code",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+        ]
+        for cand in mono_fallbacks {
+            if fc_family_installed(cand) {
+                reg = cand.clone()
+                break
+            }
+        }
+    }
+    if reg.is_empty() { reg = "monospace" }
+
+    let want_bold = parse_kitty_font_spec(cfg.bold_font)
+    let bold = if want_bold != "auto" && fc_family_installed(want_bold) {
+        want_bold
     } else {
         reg.clone()
     }
-    let italic = if !cfg.italic_font.is_empty() && cfg.italic_font != "auto" {
-        cfg.italic_font.clone()
+    let want_italic = parse_kitty_font_spec(cfg.italic_font)
+    let italic = if want_italic != "auto" {
+        fc_match_font_file_for("$want_italic:slant=italic", want_italic) ?? want_italic
     } else {
-        fc_match_font_file("$reg:slant=italic") ?? reg.clone()
+        fc_match_font_file_for("$reg:slant=italic", reg) ?? reg.clone()
     }
-    let bold_italic = if !cfg.bold_italic_font.is_empty() && cfg.bold_italic_font != "auto" {
-        cfg.bold_italic_font.clone()
+    let want_bi = parse_kitty_font_spec(cfg.bold_italic_font)
+    let bold_italic = if want_bi != "auto" {
+        fc_match_font_file_for("$want_bi:weight=bold:slant=italic", want_bi) ?? want_bi
     } else {
-        fc_match_font_file("$reg:weight=bold:slant=italic") ?? bold.clone()
+        fc_match_font_file_for("$reg:weight=bold:slant=italic", reg) ?? bold.clone()
     }
+    let ui_sans = resolve_ui_sans_font()
     FontSpecs {
         regular: reg,
         bold: bold,
         italic: italic,
         bold_italic: bold_italic,
+        ui_sans: ui_sans,
     }
 }
 
@@ -1298,6 +1445,21 @@ priv fn register_font_specs(mut r: ui.app.Runner<Win, Msg>, specs: FontSpecs)
     r.font(FACE_TERM_BOLD, specs.bold, 3u8)
     r.font(FACE_TERM_ITALIC, specs.italic, 0u8)
     r.font(FACE_TERM_BOLD_ITALIC, specs.bold_italic, 3u8)
+    r.font(FACE_UI_REGULAR, specs.ui_sans.clone(), 0u8)
+    r.font(FACE_UI_MEDIUM, specs.ui_sans.clone(), 1u8)
+    r.font(FACE_UI_SEMIBOLD, specs.ui_sans, 2u8)
+}
+
+priv fn snap_px_round(v: f32, sc: f32) -> f32 {
+    let s = if std.f32.is_finite(sc) && sc > 0.0 { sc } else { 1.0 }
+    let r = std.f32.round(v * s) / s
+    if r > 0.0 { r } else { v }
+}
+
+priv fn snap_px_ceil(v: f32, sc: f32) -> f32 {
+    let s = if std.f32.is_finite(sc) && sc > 0.0 { sc } else { 1.0 }
+    let c = std.f32.ceil(v * s) / s
+    if c > 0.0 { c } else { v }
 }
 
 priv fn measure_font_metrics(mut r: ui.app.Runner<Win, Msg>, specs: FontSpecs, size_pt: f32, pad_pt: f32, scale: f32) -> ui.terminal.CellMetrics
@@ -1305,26 +1467,27 @@ priv fn measure_font_metrics(mut r: ui.app.Runner<Win, Msg>, specs: FontSpecs, s
 {
     register_font_specs(mut r, specs)
 
+    let sc: f32 = if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
     let cw: f32 = size_pt * 0.60
     let ascent: f32 = size_pt * 1.05
     let descent: f32 = size_pt * 0.30
     let ch: f32 = ascent + descent
 
     let _ = r.with_window(.Main) { mut win =>
-        let w10 = win.measure_text("MMMMMMMMMM", size_pt, 0u8, specs.regular)
+        let w10 = win.measure_text("MMMMMMMMMM", size_pt, FACE_TERM_REG, "")
         if std.f32.is_finite(w10) && w10 > 10.0 {
-            cw = w10 / 10.0
+            cw = snap_px_round(w10 / 10.0, sc)
         }
         if win.font_metrics(size_pt, FACE_TERM_REG) is .Some(fm) {
             if fm.valid() {
                 ascent = fm.ascent
                 descent = fm.descent
+                let nat = ascent + descent
                 let lh = fm.line_h()
-                if std.f32.is_finite(lh) && lh > size_pt * 0.8 {
-                    ch = lh
-                } else {
-                    ch = ascent + descent
-                }
+                let base_h = if std.f32.is_finite(lh) && lh > nat { lh } else { nat }
+                let airy = nat * 1.08
+                let raw_ch = if airy > base_h { airy } else { base_h }
+                ch = snap_px_ceil(raw_ch, sc)
             }
         }
     }
@@ -1336,7 +1499,7 @@ priv fn measure_font_metrics(mut r: ui.app.Runner<Win, Msg>, specs: FontSpecs, s
         descent: descent,
         pad_x: pad_pt,
         pad_y: pad_pt,
-        scale_factor: if scale > 0.0 { scale } else { 1.0 },
+        scale_factor: sc,
     }
 }
 
@@ -1663,7 +1826,7 @@ priv fn reload_live_config(
     let new_cfg = load_kitty_config(s.home)
     s.cfg_stamp = config_mtime_stamp(s.home)
     if reset_font_size {
-        s.font_size_pt = new_cfg.font_size
+        s.font_size_pt = kitty_pt_to_px(new_cfg.font_size)
     }
     let specs = resolve_font_specs(new_cfg)
     s.metrics = measure_font_metrics(mut r, specs, s.font_size_pt, new_cfg.padding_pt, s.scale)
@@ -1863,18 +2026,18 @@ priv fn run_app() -> u8
     let cfg = load_kitty_config(home)
     let stamp = config_mtime_stamp(home)
     let font_specs = resolve_font_specs(cfg)
-    let font_pt = cfg.font_size
+    let font_pt = kitty_pt_to_px(cfg.font_size)
     let init_metrics = ui.terminal.CellMetrics {
-        cell_w: font_pt * 0.60,
-        cell_h: font_pt * 1.35,
+        cell_w: std.f32.round(font_pt * 0.60),
+        cell_h: std.f32.ceil(font_pt * 1.35),
         ascent: font_pt * 1.05,
         descent: font_pt * 0.30,
         pad_x: cfg.padding_pt,
         pad_y: cfg.padding_pt,
-        scale_factor: 1.5,
+        scale_factor: 1.0,
     }
-    let init_w: f32 = 680.0
-    let init_h: f32 = 460.0
+    let init_w: f32 = 920.0
+    let init_h: f32 = 600.0
 
     let first_tab = make_tab_entry(1u64, 1u64, opts.dir, cfg, init_metrics, font_pt, init_w, init_h)
     let state = AppState {
@@ -1889,7 +2052,7 @@ priv fn run_app() -> u8
         metrics: init_metrics,
         win_w: init_w,
         win_h: init_h,
-        scale: 1.5,
+        scale: 1.0,
         win_focused: true,
         tabs: [move first_tab],
         active_idx: 0u64,

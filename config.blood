@@ -20,13 +20,13 @@ pub struct KittyThemeColors {
 }
 
 pub struct KittyConfig {
-    pub font_family: str = "Adwaita Mono",
+    pub font_family: str = "JetBrainsMono Nerd Font",
     pub bold_font: str = "auto",
     pub italic_font: str = "auto",
     pub bold_italic_font: str = "auto",
     pub font_size: f32 = 11.0,
     pub scrollback_lines: u64 = 5000,
-    pub padding_pt: f32 = 6.0,
+    pub padding_pt: f32 = 10.0,
     pub confirm_close: bool = false,
     pub cursor_shape: vt.CursorShape = .Block,
     pub cursor_blink: bool = true,
@@ -94,13 +94,13 @@ pub fn default_kitty_colors() -> KittyThemeColors {
 
 pub fn default_kitty_config() -> KittyConfig {
     KittyConfig {
-        font_family: "Adwaita Mono",
+        font_family: "JetBrainsMono Nerd Font",
         bold_font: "auto",
         italic_font: "auto",
         bold_italic_font: "auto",
         font_size: 11.0,
         scrollback_lines: 5000,
-        padding_pt: 6.0,
+        padding_pt: 10.0,
         confirm_close: false,
         cursor_shape: .Block,
         cursor_blink: true,
@@ -160,6 +160,54 @@ priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
+pub fn kitty_pt_to_px(pt: f32) -> f32 {
+    let raw = pt * (96.0 / 72.0)
+    clamp_f32(std.f32.round(raw), 9.0, 48.0)
+}
+
+priv fn extract_kitty_kv_val(s: str, key_eq: str) -> Option<str> {
+    let idx = s.find(key_eq) catch { NotFound => return .None }
+    let start = idx + key_eq.len()
+    if start >= s.len() { return .None }
+    let q = s.byte(start)
+    if q == 34u8 || q == 39u8 {
+        let quote_s = if q == 34u8 { "\"" } else { "'" }
+        let end = s.find_from(quote_s, start + 1u64) catch { NotFound => s.len() }
+        let inner = s[start + 1u64..end].clone().trim()
+        return if inner.is_empty() { .None } else { .Some(inner) }
+    }
+    let end = start
+    while end < s.len() {
+        let ch = s.byte(end)
+        if ch == 32u8 || ch == 9u8 { break }
+        end += 1u64
+    }
+    let inner = s[start..end].clone().trim()
+    if inner.is_empty() { .None } else { .Some(inner) }
+}
+
+pub fn parse_kitty_font_spec(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() || std.text.ascii_lower_str(s) == "auto" {
+        return "auto"
+    }
+    if extract_kitty_kv_val(s, "family=") is .Some(fam) {
+        return fam
+    }
+    if extract_kitty_kv_val(s, "postscript_name=") is .Some(ps) {
+        return ps
+    }
+    if s.len() >= 2u64 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            let inner = s[1..s.len() - 1u64].clone().trim()
+            if !inner.is_empty() { return inner }
+        }
+    }
+    s
+}
+
 priv fn apply_kitty_conf_text(
     text: str,
     base_dir: str,
@@ -199,16 +247,17 @@ priv fn apply_kitty_conf_text(
 
         match key {
             "font_family" => {
-                if val != "auto" { cfg.font_family = val }
+                let parsed = parse_kitty_font_spec(val)
+                if parsed != "auto" { cfg.font_family = parsed }
             }
             "bold_font" => {
-                cfg.bold_font = val
+                cfg.bold_font = parse_kitty_font_spec(val)
             }
             "italic_font" => {
-                cfg.italic_font = val
+                cfg.italic_font = parse_kitty_font_spec(val)
             }
             "bold_italic_font" => {
-                cfg.bold_italic_font = val
+                cfg.bold_italic_font = parse_kitty_font_spec(val)
             }
             "font_size" => {
                 let parsed = std.num.parse_f64(val) ?? 10.5
@@ -362,11 +411,15 @@ pub fn config_mtime_stamp(home: str) -> (i64, i64)
         .Ok(st) => st.modified.ns
         .Err(_) => 0
     }
-    let m2: i64 = match try { std.sys.Fs.lstat("$home/.config/kitty/current-theme.conf")? } {
+    let m_cur: i64 = match try { std.sys.Fs.lstat("$home/.config/kitty/current-theme.conf")? } {
         .Ok(st) => st.modified.ns
         .Err(_) => 0
     }
-    (m1, m2)
+    let m_thm: i64 = match try { std.sys.Fs.lstat("$home/.config/kitty/theme-colors.conf")? } {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0
+    }
+    (m1, m_cur ^ m_thm)
 }
 
 test "loads kitty.conf, extended keys, and included current-theme.conf in MemFs" {
@@ -425,5 +478,12 @@ test "loads kitty.conf, extended keys, and included current-theme.conf in MemFs"
         assert cfg.colors.is_dark
         let st = config_mtime_stamp("/home/u")
         assert st.0 >= 0 && st.1 >= 0
+
+        assert parse_kitty_font_spec("family=\"JetBrainsMono Nerd Font\"") == "JetBrainsMono Nerd Font"
+        assert parse_kitty_font_spec("family='Adwaita Mono' style=Regular") == "Adwaita Mono"
+        assert parse_kitty_font_spec("postscript_name=JetBrainsMonoNF-Bold") == "JetBrainsMonoNF-Bold"
+        assert parse_kitty_font_spec("auto") == "auto"
+        assert kitty_pt_to_px(11.0) == 15.0
+        assert kitty_pt_to_px(10.5) == 14.0
     }
 }
