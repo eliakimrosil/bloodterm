@@ -31,7 +31,7 @@ pub struct KittyConfig {
     pub cursor_shape: vt.CursorShape = .Block,
     pub cursor_blink: bool = true,
     pub copy_on_select: bool = false,
-    pub background_opacity: f32 = 1.0,
+    pub background_opacity: f32 = 0.7,
     pub inactive_text_alpha: f32 = 0.78,
     pub tab_bar_edge: TabBarEdge = .Bottom,
     pub shell: str = "",
@@ -76,18 +76,57 @@ priv fn is_dark_rgb(c: vt.Rgb) -> bool {
     luma < 128000u32
 }
 
+priv fn rgb_hex(r: u8, g: u8, b: u8) -> vt.Rgb {
+    vt.Rgb { r: r, g: g, b: b }
+}
+
 pub fn default_kitty_colors() -> KittyThemeColors {
-    let th = ui.terminal.Theme.dark()
+    let bg_black = rgb_hex(0x00u8, 0x00u8, 0x00u8)
+    let c_dark = rgb_hex(0x1au8, 0x21u8, 0x2eu8)
+    let c_dim = rgb_hex(0x5au8, 0x64u8, 0x77u8)
+    let c_fg = rgb_hex(0xabu8, 0xb2u8, 0xbcu8)
+    let c_pink = rgb_hex(0xedu8, 0x95u8, 0x97u8)
+    let c_yellow = rgb_hex(0xcfu8, 0xadu8, 0xaeu8)
+    let c_blue = rgb_hex(0x2du8, 0x6cu8, 0xa9u8)
+    let th = ui.terminal.Theme {
+        fg: c_fg,
+        bg: bg_black,
+        cursor: c_fg,
+        cursor_text: bg_black,
+        selection_bg: c_blue,
+        selection_alpha: 0.72,
+        match_bg: c_blue,
+        active_match_bg: c_pink,
+        link_color: c_pink,
+        ansi: [
+            c_dark,
+            c_pink,
+            c_fg,
+            c_yellow,
+            c_blue,
+            c_pink,
+            c_blue,
+            c_fg,
+            c_dim,
+            c_pink,
+            c_fg,
+            c_yellow,
+            c_blue,
+            c_pink,
+            c_blue,
+            c_fg,
+        ],
+    }
     KittyThemeColors {
         term_theme: move th,
-        selection_fg: .None,
-        tab_bar_bg: ui.Color.from_rgb(0x0b0d11u32, 1.0),
-        active_tab_bg: ui.Color.from_rgb(0x282d38u32, 1.0),
-        active_tab_fg: ui.Color.from_rgb(0xf1f5f9u32, 1.0),
-        inactive_tab_bg: ui.Color.from_rgb(0x14171fu32, 1.0),
-        inactive_tab_fg: ui.Color.from_rgb(0x8a92a4u32, 1.0),
-        active_border: ui.Color.from_rgb(0x4c8ee8u32, 1.0),
-        inactive_border: ui.Color.from_rgb(0x262a34u32, 1.0),
+        selection_fg: .Some(c_dark),
+        tab_bar_bg: ui.Color.from_rgb(0x0a0d12u32, 1.0),
+        active_tab_bg: ui.Color.from_rgb(0x1a212eu32, 1.0),
+        active_tab_fg: ui.Color.from_rgb(0xabb2bcu32, 1.0),
+        inactive_tab_bg: ui.Color.from_rgb(0x11161fu32, 1.0),
+        inactive_tab_fg: ui.Color.from_rgb(0x5a6477u32, 1.0),
+        active_border: ui.Color.from_rgb(0x2d6ca9u32, 1.0),
+        inactive_border: ui.Color.from_rgb(0x1a212eu32, 1.0),
         is_dark: true,
     }
 }
@@ -105,7 +144,7 @@ pub fn default_kitty_config() -> KittyConfig {
         cursor_shape: .Block,
         cursor_blink: true,
         copy_on_select: false,
-        background_opacity: 1.0,
+        background_opacity: 0.7,
         inactive_text_alpha: 0.78,
         tab_bar_edge: .Bottom,
         shell: "",
@@ -485,5 +524,18 @@ test "loads kitty.conf, extended keys, and included current-theme.conf in MemFs"
         assert parse_kitty_font_spec("auto") == "auto"
         assert kitty_pt_to_px(11.0) == 15.0
         assert kitty_pt_to_px(10.5) == 14.0
+
+        let def = default_kitty_config()
+        assert def.font_family == "JetBrainsMono Nerd Font"
+        assert !def.confirm_close
+        assert def.background_opacity > 0.69 && def.background_opacity < 0.71
+        assert def.colors.term_theme.bg == vt.Rgb { r: 0x00u8, g: 0x00u8, b: 0x00u8 }
+        assert def.colors.term_theme.fg == vt.Rgb { r: 0xabu8, g: 0xb2u8, b: 0xbcu8 }
+        assert def.colors.term_theme.cursor == vt.Rgb { r: 0xabu8, g: 0xb2u8, b: 0xbcu8 }
+        assert def.colors.term_theme.selection_bg == vt.Rgb { r: 0x2du8, g: 0x6cu8, b: 0xa9u8 }
+        assert def.colors.selection_fg == .Some(vt.Rgb { r: 0x1au8, g: 0x21u8, b: 0x2eu8 })
+        assert def.colors.term_theme.link_color == vt.Rgb { r: 0xedu8, g: 0x95u8, b: 0x97u8 }
+        assert def.colors.term_theme.ansi[0] == vt.Rgb { r: 0x1au8, g: 0x21u8, b: 0x2eu8 }
+        assert def.colors.term_theme.ansi[8] == vt.Rgb { r: 0x5au8, g: 0x64u8, b: 0x77u8 }
     }
 }
