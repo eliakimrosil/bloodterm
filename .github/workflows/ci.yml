@@ -1,15 +1,38 @@
-name: CI (Linux x86_64)
+name: CI & Release (Linux x86_64 & ARM64)
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    name: Build & Test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            blood_arch: x86_64
+            blood_sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+            wgpu_arch: x86_64
+            wgpu_sha256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            blood_arch: arm64
+            blood_sha256: ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8
+            wgpu_arch: aarch64
+            wgpu_sha256: 015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
     env:
+      APP_NAME: bloodterm
       BLOOD_VER: 0.0.27
       WGPU_VER: 29.0.1.1
     steps:
@@ -24,30 +47,94 @@ jobs:
             libfreetype-dev libharfbuzz-dev libfontconfig1-dev libvulkan-dev \
             fontconfig fonts-dejavu-core
 
-      - name: Install Blood ${{ env.BLOOD_VER }} (linux-x86_64)
+      - name: Install Blood ${{ env.BLOOD_VER }} (linux-${{ matrix.blood_arch }})
         run: |
           mkdir -p "$HOME/.local/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/blood-${BLOOD_VER}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          echo "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  /tmp/blood.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/blood-${BLOOD_VER}-linux-${{ matrix.blood_arch }}.tar.gz" -o /tmp/blood.tar.gz
+          echo "${{ matrix.blood_sha256 }}  /tmp/blood.tar.gz" | sha256sum -c -
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
 
-      - name: Install wgpu-native ${{ env.WGPU_VER }} (linux-x86_64)
+      - name: Install wgpu-native ${{ env.WGPU_VER }} (linux-${{ matrix.wgpu_arch }})
         run: |
           mkdir -p /tmp/wgpu
-          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v${WGPU_VER}/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
-          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  /tmp/wgpu.zip" | sha256sum -c -
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v${WGPU_VER}/wgpu-linux-${{ matrix.wgpu_arch }}-release.zip" -o /tmp/wgpu.zip
+          echo "${{ matrix.wgpu_sha256 }}  /tmp/wgpu.zip" | sha256sum -c -
           unzip -q /tmp/wgpu.zip -d /tmp/wgpu
           sudo mkdir -p /usr/local/include/webgpu /usr/local/lib
           sudo cp -a /tmp/wgpu/include/webgpu/. /usr/local/include/webgpu/
           sudo cp -a /tmp/wgpu/lib/libwgpu_native.so /usr/local/lib/
           sudo ldconfig
 
-      - name: Check, lint, test, and build bloodterm
+      - name: Check, lint, test, and build ${{ env.APP_NAME }}
         run: |
           blood --version
           blood check
           blood lint
           blood test
-          blood build -o ./bloodterm
-          ldd ./bloodterm
+          blood build -o "./${APP_NAME}"
+          ldd "./${APP_NAME}"
+          ldd "./${APP_NAME}" | grep -q 'libwgpu_native\.so'
+
+      - name: Package self-contained Linux ${{ matrix.arch }} tarball
+        run: |
+          STAGE="dist/${APP_NAME}-linux-${{ matrix.arch }}"
+          mkdir -p "${STAGE}/lib" "${STAGE}/assets"
+          install -Dm755 "./${APP_NAME}" "${STAGE}/lib/${APP_NAME}.bin"
+          install -Dm755 /usr/local/lib/libwgpu_native.so "${STAGE}/lib/libwgpu_native.so"
+          install -Dm644 "assets/${APP_NAME}.desktop" "${STAGE}/assets/${APP_NAME}.desktop"
+          install -Dm644 README.md "${STAGE}/README.md"
+          cat > "${STAGE}/${APP_NAME}" <<'EOF'
+          #!/bin/sh
+          set -e
+          DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "$DIR/lib/bloodterm.bin" "$@"
+          EOF
+          chmod 755 "${STAGE}/${APP_NAME}"
+          tar -C dist -czf "dist/${APP_NAME}-linux-${{ matrix.arch }}.tar.gz" "${APP_NAME}-linux-${{ matrix.arch }}"
+          (cd dist && sha256sum "${APP_NAME}-linux-${{ matrix.arch }}.tar.gz" > "${APP_NAME}-linux-${{ matrix.arch }}.tar.gz.sha256")
+          ls -lh dist/
+
+      - name: Upload ${{ matrix.arch }} build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodterm-linux-${{ matrix.arch }}
+          path: |
+            dist/bloodterm-linux-${{ matrix.arch }}.tar.gz
+            dist/bloodterm-linux-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/*.tar.gz release-assets/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" release-assets/*.tar.gz release-assets/SHA256SUMS.txt \
+              --title "BloodTerm $TAG" \
+              --generate-notes
+          fi
