@@ -43,7 +43,9 @@ jobs:
           sudo apt-get update
           CLANG_VER=""
           for v in 21 20 19; do
-            if apt-cache show "clang-$v" >/dev/null 2>&1 && apt-cache show "lld-$v" >/dev/null 2>&1; then
+            cand_c=$(apt-cache policy "clang-$v" 2>/dev/null | awk '/Candidate:/ {print $2}')
+            cand_l=$(apt-cache policy "lld-$v" 2>/dev/null | awk '/Candidate:/ {print $2}')
+            if [ -n "$cand_c" ] && [ "$cand_c" != "(none)" ] && [ -n "$cand_l" ] && [ "$cand_l" != "(none)" ]; then
               CLANG_VER="$v"
               break
             fi
