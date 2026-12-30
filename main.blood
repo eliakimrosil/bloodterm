@@ -1,0 +1,1503 @@
+namespace bloodterm
+
+@derive(Copy, Eq, Show)
+priv enum Win { Main }
+
+priv const FACE_TERM_REG: u8 = 16u8
+priv const FACE_TERM_BOLD: u8 = 17u8
+priv const TAB_BAR_H: f32 = 25.0
+
+priv linear struct PtySlot {
+    id: u64,
+    session: ui.terminal.LocalSession,
+}
+
+pub struct TabEntry {
+    pub id: u64,
+    pub title: str,
+    pub cwd: str,
+    pub pane: ui.terminal.PaneState,
+    pub anim: ui.terminal.KittyAnimTracker,
+    pub raw_fd: Option<i32>,
+    pub exited: bool,
+}
+
+@derive(Eq)
+priv enum HostCmd {
+    SpawnTab { id: u64, cwd: str, program: str, args: Vec<str> },
+    CloseTab { id: u64 },
+    DrainPty { id: u64 },
+    SendInput { id: u64, input: ui.terminal.PaneInput },
+    ResizeAll { win_w: f32, win_h: f32 },
+    RequestClipboardPaste { id: u64 },
+    ApplyFont { size_pt: f32 },
+    ReloadConfig,
+    CheckThemeHotReload,
+    Tick { now_ns: u64 },
+    ClearScrollback { id: u64 },
+}
+
+@derive(Eq)
+pub enum Msg {
+    TermInput(ui.InputEvent),
+    WindowChanged(ui.WindowInfo),
+    PtyReady(u64),
+    Tick,
+    PollTheme,
+    NewTab,
+    CloseTab(u64),
+    CloseActiveTab,
+    SelectTab(u64),
+    NextTab,
+    PrevTab,
+    CopySelection,
+    PasteClipboard,
+    OpenFind,
+    ClearScrollback,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ReloadConfig,
+    OpenContextMenu { x: f32, y: f32 },
+    CloseContextMenu,
+    FocusPane,
+    Quit,
+}
+
+pub struct AppState {
+    pub home: str,
+    pub init_cwd: str,
+    pub custom_title: str,
+    pub custom_cmd: Vec<str>,
+    pub cfg: KittyConfig,
+    pub cfg_stamp: (i64, i64),
+    pub font_size_pt: f32,
+    pub metrics: ui.terminal.CellMetrics,
+    pub win_w: f32,
+    pub win_h: f32,
+    pub scale: f32,
+    pub tabs: Vec<TabEntry>,
+    pub active_idx: u64,
+    pub next_tab_id: u64,
+    pub ctx_open: bool,
+    pub ctx_x: f32,
+    pub ctx_y: f32,
+    pub wheel_accum: f32,
+    pub pending: Vec<HostCmd>,
+}
+
+priv fn active_tab_id(s: AppState) -> Option<u64> {
+    if s.active_idx >= s.tabs.len() { return .None }
+    match s.tabs.get_view(s.active_idx) {
+        .Some(t) => .Some(t.id)
+        .None => .None
+    }
+}
+
+priv fn pane_height(s: AppState) -> f32 {
+    let tab_h: f32 = if s.tabs.len() > 1u64 { TAB_BAR_H } else { 0.0 }
+    let h = s.win_h - tab_h
+    if h < 48.0 { 48.0 } else { h }
+}
+
+priv fn clamp_f(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi <= lo { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn trim_tab_title(s: str, max_chars: u64) -> str {
+    let clean = s.trim()
+    if clean.is_empty() { return "bash" }
+    if clean.len() <= max_chars || max_chars <= 3 {
+        return clean
+    }
+    let cut = clean.floor_char_boundary(max_chars - 1)
+    let head = clean[0..cut]
+    "$head…"
+}
+
+priv fn theme_kind_for(cfg: KittyConfig) -> ui.terminal.ThemeKind {
+    if cfg.colors.is_dark { ui.terminal.ThemeKind.Dark } else { ui.terminal.ThemeKind.Light }
+}
+
+priv fn apply_cfg_to_pane(mut pane: ui.terminal.PaneState, cfg: KittyConfig, metrics: ui.terminal.CellMetrics, font_size_pt: f32) {
+    pane.set_custom_theme(cfg.colors.term_theme.clone(), theme_kind_for(cfg))
+    pane.selection_fg_override = cfg.colors.selection_fg
+    pane.set_metrics(metrics, font_size_pt)
+    pane.mono_face = FACE_TERM_REG
+    pane.bold_face = FACE_TERM_BOLD
+    pane.italic_face = FACE_TERM_REG
+    pane.bold_italic_face = FACE_TERM_BOLD
+}
+
+priv fn make_tab_entry(
+    id: u64,
+    cwd: str,
+    cfg: KittyConfig,
+    metrics: ui.terminal.CellMetrics,
+    font_size_pt: f32,
+    pane_w: f32,
+    pane_h: f32,
+) -> TabEntry {
+    let grid = metrics.grid_for(pane_w, pane_h)
+    let pane = ui.terminal.PaneState.with_scrollback(
+        grid.rows,
+        grid.cols,
+        theme_kind_for(cfg),
+        cfg.scrollback_lines,
+        ui.terminal.HostPlatform.current(),
+    )
+    apply_cfg_to_pane(mut pane, cfg, metrics, font_size_pt)
+    pane.focused = true
+    TabEntry {
+        id: id,
+        title: "bash",
+        cwd: cwd.clone(),
+        pane: move pane,
+        anim: ui.terminal.KittyAnimTracker.new(),
+        raw_fd: .None,
+        exited: false,
+    }
+}
+
+priv fn shell(s: AppState, mut sh: ui.app.Shell<Win, Msg>) {
+    let title = if !s.custom_title.is_empty() {
+        s.custom_title.clone()
+    } else if s.active_idx < s.tabs.len() {
+        match s.tabs.get_view(s.active_idx) {
+            .Some(t) => if t.title.is_empty() { "BloodTerm" } else { t.title.clone() }
+            .None => "BloodTerm"
+        }
+    } else {
+        "BloodTerm"
+    }
+
+    sh.window_with(
+        .Main,
+        title,
+        ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size.new(s.win_w, s.win_h)
+                min: .Some(ui.Size.new(320.0, 200.0))
+            }
+            theme: if s.cfg.colors.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+        },
+    )
+    sh.on_change { info => Msg.WindowChanged(info) }
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+
+    // Register every live PTY fd for instant kernel poll() wakeup (zero polling CPU).
+    for i in 0..s.tabs.len() {
+        let .Some(t) = s.tabs.get_view(i) else { continue }
+        if !t.exited {
+            if t.raw_fd is .Some(fd) {
+                sh.fd(fd, Msg.PtyReady(t.id))
+            }
+        }
+    }
+
+    // Cursor blink & scrollback compression timer + 1s live Kitty theme watcher.
+    sh.every("term_tick", std.time.millis(250), .Tick)
+    sh.every("theme_watch", std.time.seconds(1), .PollTheme)
+}
+
+// ---------------------------------------------------------------------------
+// View (Pure Edge-to-Edge Terminal + Optional Kitty Tab Bar + Context Menu)
+// ---------------------------------------------------------------------------
+
+priv struct CtxRowSpec {
+    key: str,
+    label: str,
+    shortcut: str,
+    disabled: bool,
+}
+
+priv fn draw_ctx_row(mut v: ui.View<Msg>, spec: CtxRowSpec, colors: KittyThemeColors, move msg: Msg) {
+    let fg = ui.terminal.srgb_to_ui(colors.term_theme.fg, 1.0)
+    let muted = fg.with_alpha(0.55)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: if spec.disabled { .None } else { .Some(colors.active_tab_bg) }
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        opacity: if spec.disabled { 0.38 } else { 1.0 }
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(fg)
+    })
+    let sc_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(muted)
+    })
+    v.row(spec.key, ui.Box { style: st, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+        if !spec.disabled {
+            v.on_click(move msg)
+        }
+        v.text("l", spec.label, lbl_st)
+        if !spec.shortcut.is_empty() {
+            v.text("s", spec.shortcut, sc_st)
+        }
+    }
+}
+
+priv fn draw_ctx_sep(mut v: ui.View<Msg>, key: str, colors: KittyThemeColors) {
+    let sep = v.style(ui.Style { bg: .Some(colors.inactive_border.with_alpha(0.75)) })
+    v.row(key, ui.Box { pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+        v.rect("ln", ui.Box { style: sep, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+priv fn draw_context_menu(s: AppState, mut v: ui.View<Msg>) {
+    if !s.ctx_open { return }
+    let colors = s.cfg.colors
+    let vp = v.vp()
+    let menu_w: f32 = 220.0
+    let left = clamp_f(s.ctx_x, 4.0, vp.w - menu_w - 8.0)
+    let top = clamp_f(s.ctx_y, 4.0, vp.h - 290.0)
+    let has_sel = if s.active_idx < s.tabs.len() {
+        match s.tabs.get_view(s.active_idx) {
+            .Some(t) => t.pane.selection is .Some(_)
+            .None => false
+        }
+    } else {
+        false
+    }
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(colors.inactive_tab_bg)
+        border: .Some(colors.inactive_border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(4.0)
+        shadow_blur: 16.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.50
+    })
+
+    v.stack("ctx_overlay", ui.Box.fill()) { mut v =>
+        v.row("scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+            v.on_click(.CloseContextMenu)
+            v.on_right_click(.CloseContextMenu)
+        }
+        v.col("pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left, top: top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("menu", ui.Box { style: panel_st, w: .Fixed { pt: menu_w }, h: .Hug, gap: 1.0 }) { mut v =>
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_cp", label: "Copy", shortcut: "Ctrl+Shift+C", disabled: !has_sel }, colors, .CopySelection)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_ps", label: "Paste", shortcut: "Ctrl+Shift+V", disabled: false }, colors, .PasteClipboard)
+                draw_ctx_sep(mut v, "s1", colors)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_fd", label: "Find…", shortcut: "Ctrl+Shift+F", disabled: false }, colors, .OpenFind)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_cl", label: "Clear Scrollback", shortcut: "", disabled: false }, colors, .ClearScrollback)
+                draw_ctx_sep(mut v, "s2", colors)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_nt", label: "New Tab", shortcut: "Ctrl+Shift+T", disabled: false }, colors, .NewTab)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_ct", label: "Close Tab", shortcut: "Ctrl+Shift+W", disabled: false }, colors, .CloseActiveTab)
+                draw_ctx_sep(mut v, "s3", colors)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_zi", label: "Increase Font Size", shortcut: "Ctrl+Shift++", disabled: false }, colors, .ZoomIn)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_zo", label: "Decrease Font Size", shortcut: "Ctrl+Shift+-", disabled: false }, colors, .ZoomOut)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_zr", label: "Reset Font Size", shortcut: "Ctrl+Shift+0", disabled: false }, colors, .ZoomReset)
+                draw_ctx_sep(mut v, "s4", colors)
+                draw_ctx_row(mut v, CtxRowSpec { key: "m_rl", label: "Reload Config", shortcut: "Ctrl+Shift+F5", disabled: false }, colors, .ReloadConfig)
+            }
+        }
+    }
+}
+
+priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
+    if s.tabs.len() <= 1u64 { return }
+    let colors = s.cfg.colors
+    let bar_st = v.style(ui.Style {
+        bg: .Some(colors.tab_bar_bg)
+        pad: ui.Insets.xy(4.0, 2.0)
+    })
+    let div_st = v.style(ui.Style { bg: .Some(colors.inactive_border.with_alpha(0.65)) })
+
+    v.col("tabbar_wrap", ui.Box { gap: 0.0 }) { mut v =>
+        v.rect("tb_line", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        v.row("tabbar", ui.Box { style: bar_st, h: .Fixed { pt: TAB_BAR_H - 1.0 }, align: .Center, gap: 3.0 }) { mut v =>
+            for i in 0..s.tabs.len() {
+                let .Some(t) = s.tabs.get_view(i) else { continue }
+                let is_active = i == s.active_idx
+                let tid = t.id
+                let num = i + 1u64
+                let lbl = "$num: ${trim_tab_title(t.title.clone(), 18)}"
+                let tab_st = v.style(ui.Style {
+                    bg: .Some(if is_active { colors.active_tab_bg } else { colors.inactive_tab_bg })
+                    hover_bg: .Some(if is_active { colors.active_tab_bg } else { colors.active_tab_bg.with_alpha(0.55) })
+                    radius: 4.0
+                    pad: ui.Insets.xy(9.0, 2.0)
+                })
+                let txt_st = v.style(ui.Style {
+                    font: ui.Font.sized(11.5, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                    color: .Some(if is_active { colors.active_tab_fg } else { colors.inactive_tab_fg })
+                })
+                v.row("tab_$tid", ui.Box { w: .Hug, h: .Fill, style: tab_st, align: .Center, gap: 6.0 }) { mut v =>
+                    v.on_click(Msg.SelectTab(i))
+                    v.text("lbl", lbl, txt_st)
+                    if is_active {
+                        let x_st = v.style(ui.Style {
+                            font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                            color: .Some(colors.active_tab_fg.with_alpha(0.75))
+                        })
+                        v.row("x_$tid", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                            v.on_click(Msg.CloseTab(tid))
+                            v.text("xt", "×", x_st)
+                        }
+                    }
+                }
+            }
+            let plus_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(colors.inactive_tab_bg)
+                radius: 4.0
+                pad: ui.Insets.xy(7.0, 2.0)
+            })
+            let plus_txt = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                color: .Some(colors.inactive_tab_fg)
+            })
+            v.row("tab_add", ui.Box { w: .Hug, h: .Fill, style: plus_st, align: .Center }) { mut v =>
+                v.on_click(.NewTab)
+                v.text("pt", "+", plus_txt)
+            }
+        }
+    }
+}
+
+pub fn draw(_win: Win, s: AppState, mut v: ui.View<Msg>) {
+    draw_view(s, mut v)
+}
+
+pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
+    let bg = ui.terminal.srgb_to_ui(s.cfg.colors.term_theme.bg, 1.0)
+    let root_st = v.style(ui.Style { bg: .Some(bg) })
+
+    v.stack("app_stack", ui.Box.fill()) { mut v =>
+        v.col("root", ui.Box { h: .Fill, style: root_st, gap: 0.0 }) { mut v =>
+            v.col("term_host", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+                if s.active_idx < s.tabs.len() {
+                    let .Some(tab) = s.tabs.get_view(s.active_idx) else { return }
+                    ui.terminal.view_pane(tab.pane, mut v)
+                }
+            }
+            v.on_input_masked(ui.InputMask.all()) { move ev =>
+                ui.Reply.Send(Msg.TermInput(move ev))
+            }
+
+            draw_tab_bar(s, mut v)
+        }
+
+        draw_context_menu(s, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure MVU Update
+// ---------------------------------------------------------------------------
+
+priv fn term_focus_id() -> ui.Id {
+    ui.key("app_stack").child("root").child("term_host")
+}
+
+priv fn push_new_tab(mut s: AppState, mut cmds: ui.Cmds<Msg>, program: str, args: Vec<str>) {
+    let cwd = if s.active_idx < s.tabs.len() {
+        match s.tabs.get_view(s.active_idx) {
+            .Some(t) => if t.cwd.is_empty() { s.init_cwd.clone() } else { t.cwd.clone() }
+            .None => s.init_cwd.clone()
+        }
+    } else {
+        s.init_cwd.clone()
+    }
+    let id = s.next_tab_id
+    s.next_tab_id += 1u64
+    let entry = make_tab_entry(id, cwd, s.cfg, s.metrics, s.font_size_pt, s.win_w, pane_height(s))
+    s.tabs.push(move entry)
+    s.active_idx = s.tabs.len() - 1u64
+    s.ctx_open = false
+    s.pending.push(.SpawnTab { id: id, cwd: cwd, program: program.clone(), args: args.clone() })
+    if s.tabs.len() == 2u64 {
+        s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
+    }
+    cmds.focus(term_focus_id())
+}
+
+priv fn handle_term_input(mut s: AppState, move ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) {
+    let .Some(tid) = active_tab_id(s) else { return }
+    let mods = vt_mods_from_ui(ev.mods)
+
+    match move ev.kind {
+        .Focus => {
+            s.pending.push(.SendInput { id: tid, input: .Focus(true) })
+        }
+        .Blur => {
+            s.pending.push(.SendInput { id: tid, input: .Focus(false) })
+        }
+        .Composing { text, caret } => {
+            s.pending.push(.SendInput { id: tid, input: .Preedit { text: move text, cursor: caret } })
+        }
+        .Text { text } => {
+            s.ctx_open = false
+            // If Alt is held on a single scalar, send as Alt+Key chord for readline/vim.
+            if ev.mods.opt && !ev.mods.cmd {
+                if single_char_scalar(text) is .Some(sc) {
+                    s.pending.push(.SendInput {
+                        id: tid,
+                        input: .Key(vt.KeyEvent { key: .Char(sc), mods: mods, action: .Press, text: "" }),
+                    })
+                    return
+                }
+            }
+            s.pending.push(.SendInput {
+                id: tid,
+                input: .Commit { text: move text, composed: false, repeat: false },
+            })
+        }
+        .Key { key, repeat } => {
+            if s.ctx_open && key is .Escape {
+                s.ctx_open = false
+                return
+            }
+            s.ctx_open = false
+            match match_shortcut(key, ev.mods) {
+                .NewTab => { cmds.send(.NewTab); return }
+                .CloseTab => { cmds.send(.CloseActiveTab); return }
+                .NextTab => { cmds.send(.NextTab); return }
+                .PrevTab => { cmds.send(.PrevTab); return }
+                .Copy => { cmds.send(.CopySelection); return }
+                .Paste => { cmds.send(.PasteClipboard); return }
+                .OpenFind => { cmds.send(.OpenFind); return }
+                .ZoomIn => { cmds.send(.ZoomIn); return }
+                .ZoomOut => { cmds.send(.ZoomOut); return }
+                .ZoomReset => { cmds.send(.ZoomReset); return }
+                .ReloadConfig => { cmds.send(.ReloadConfig); return }
+                .ScrollPageUp => {
+                    let rows: i64 = if s.active_idx < s.tabs.len() {
+                        match s.tabs.get_view(s.active_idx) {
+                            .Some(t) => t.pane.snap.size.rows.to_i64()
+                            .None => 20
+                        }
+                    } else {
+                        20
+                    }
+                    let delta = if rows > 2 { rows - 2 } else { 1 }
+                    s.pending.push(.SendInput { id: tid, input: .Scroll { delta_lines: delta, mods: vt.KeyMods {}, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 } })
+                    return
+                }
+                .ScrollPageDown => {
+                    let rows: i64 = if s.active_idx < s.tabs.len() {
+                        match s.tabs.get_view(s.active_idx) {
+                            .Some(t) => t.pane.snap.size.rows.to_i64()
+                            .None => 20
+                        }
+                    } else {
+                        20
+                    }
+                    let delta = if rows > 2 { -(rows - 2) } else { -1 }
+                    s.pending.push(.SendInput { id: tid, input: .Scroll { delta_lines: delta, mods: vt.KeyMods {}, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 } })
+                    return
+                }
+                .None => {}
+            }
+            if vt_key_from_ui(key) is .Some(vk) {
+                let act = if repeat { vt.KeyAction.Repeat } else { vt.KeyAction.Press }
+                s.pending.push(.SendInput {
+                    id: tid,
+                    input: .Key(vt.KeyEvent { key: vk, mods: mods, action: act, text: "" }),
+                })
+            }
+        }
+        .Down { button, clicks } => {
+            cmds.focus(term_focus_id())
+            let mouse_captured = if s.active_idx < s.tabs.len() {
+                match s.tabs.get_view(s.active_idx) {
+                    .Some(t) => t.pane.term.modes.mouse_tracking != .None
+                    .None => false
+                }
+            } else {
+                false
+            }
+            if button is .Right && (!mouse_captured || ev.mods.shift) {
+                s.ctx_open = true
+                s.ctx_x = ev.rect.x + ev.x
+                s.ctx_y = ev.rect.y + ev.y
+                return
+            }
+            s.ctx_open = false
+            let size = if s.active_idx < s.tabs.len() {
+                match s.tabs.get_view(s.active_idx) {
+                    .Some(t) => t.pane.snap.size
+                    .None => vt.GridSize.new(24u64, 80u64)
+                }
+            } else {
+                vt.GridSize.new(24u64, 80u64)
+            }
+            let (col, row) = s.metrics.hit_cell(ev.x, ev.y, size)
+            s.pending.push(.SendInput {
+                id: tid,
+                input: .PointerDown {
+                    button: vt_button_from_ui(button),
+                    col: col,
+                    row: row,
+                    x_pt: ev.x,
+                    y_pt: ev.y,
+                    clicks: click_kind_from_u32(clicks),
+                    mods: mods,
+                },
+            })
+        }
+        .Move => {
+            let size = if s.active_idx < s.tabs.len() {
+                match s.tabs.get_view(s.active_idx) {
+                    .Some(t) => t.pane.snap.size
+                    .None => vt.GridSize.new(24u64, 80u64)
+                }
+            } else {
+                vt.GridSize.new(24u64, 80u64)
+            }
+            let (col, row) = s.metrics.hit_cell(ev.x, ev.y, size)
+            s.pending.push(.SendInput {
+                id: tid,
+                input: .PointerMove { col: col, row: row, x_pt: ev.x, y_pt: ev.y, mods: mods },
+            })
+        }
+        .Up { button } => {
+            let size = if s.active_idx < s.tabs.len() {
+                match s.tabs.get_view(s.active_idx) {
+                    .Some(t) => t.pane.snap.size
+                    .None => vt.GridSize.new(24u64, 80u64)
+                }
+            } else {
+                vt.GridSize.new(24u64, 80u64)
+            }
+            let (col, row) = s.metrics.hit_cell(ev.x, ev.y, size)
+            s.pending.push(.SendInput {
+                id: tid,
+                input: .PointerUp {
+                    button: vt_button_from_ui(button),
+                    col: col,
+                    row: row,
+                    x_pt: ev.x,
+                    y_pt: ev.y,
+                    mods: mods,
+                },
+            })
+        }
+        .Wheel { dy, precise, .. } => {
+            let lines_f: f32 = if precise {
+                s.wheel_accum += dy / (if s.metrics.cell_h > 4.0 { s.metrics.cell_h } else { 16.0 })
+                let whole = s.wheel_accum.to_i64()
+                s.wheel_accum -= whole.to_f32()
+                whole.to_f32()
+            } else if dy > 0.0 {
+                3.0
+            } else if dy < 0.0 {
+                -3.0
+            } else {
+                0.0
+            }
+            let delta = lines_f.to_i64()
+            if delta != 0 {
+                let size = if s.active_idx < s.tabs.len() {
+                    match s.tabs.get_view(s.active_idx) {
+                        .Some(t) => t.pane.snap.size
+                        .None => vt.GridSize.new(24u64, 80u64)
+                    }
+                } else {
+                    vt.GridSize.new(24u64, 80u64)
+                }
+                let (col, row) = s.metrics.hit_cell(ev.x, ev.y, size)
+                s.pending.push(.SendInput {
+                    id: tid,
+                    input: .Scroll { delta_lines: delta, mods: mods, col: col, row: row, x_pt: ev.x, y_pt: ev.y },
+                })
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .TermInput(ev) => handle_term_input(mut s, move ev, mut cmds)
+        .WindowChanged(info) => {
+            let changed = (info.w > 0.0 && info.w != s.win_w) || (info.h > 0.0 && info.h != s.win_h)
+            if info.w > 0.0 { s.win_w = info.w }
+            if info.h > 0.0 { s.win_h = info.h }
+            if info.scale > 0.0 { s.scale = info.scale }
+            if changed {
+                s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
+            }
+            if info.focused {
+                cmds.focus(term_focus_id())
+            }
+        }
+        .PtyReady(id) => {
+            s.pending.push(.DrainPty { id: id })
+        }
+        .Tick => {
+            s.pending.push(.Tick { now_ns: std.perf.now_ns() })
+        }
+        .PollTheme => {
+            s.pending.push(.CheckThemeHotReload)
+        }
+        .NewTab => {
+            push_new_tab(mut s, mut cmds, "", [])
+        }
+        .CloseTab(id) => {
+            s.ctx_open = false
+            s.pending.push(.CloseTab { id: id })
+        }
+        .CloseActiveTab => {
+            s.ctx_open = false
+            if active_tab_id(s) is .Some(id) {
+                s.pending.push(.CloseTab { id: id })
+            }
+        }
+        .SelectTab(ix) => {
+            if ix < s.tabs.len() {
+                s.active_idx = ix
+                s.ctx_open = false
+                cmds.focus(term_focus_id())
+            }
+        }
+        .NextTab => {
+            let n = s.tabs.len()
+            if n > 1u64 {
+                s.active_idx = (s.active_idx + 1u64) % n
+                s.ctx_open = false
+                cmds.focus(term_focus_id())
+            }
+        }
+        .PrevTab => {
+            let n = s.tabs.len()
+            if n > 1u64 {
+                s.active_idx = if s.active_idx == 0u64 { n - 1u64 } else { s.active_idx - 1u64 }
+                s.ctx_open = false
+                cmds.focus(term_focus_id())
+            }
+        }
+        .CopySelection => {
+            s.ctx_open = false
+            if active_tab_id(s) is .Some(tid) {
+                s.pending.push(.SendInput { id: tid, input: .Copy })
+            }
+        }
+        .PasteClipboard => {
+            s.ctx_open = false
+            if active_tab_id(s) is .Some(tid) {
+                s.pending.push(.RequestClipboardPaste { id: tid })
+            }
+        }
+        .OpenFind => {
+            s.ctx_open = false
+            if active_tab_id(s) is .Some(tid) {
+                s.pending.push(.SendInput { id: tid, input: .OpenFind })
+            }
+        }
+        .ClearScrollback => {
+            s.ctx_open = false
+            if active_tab_id(s) is .Some(tid) {
+                s.pending.push(.ClearScrollback { id: tid })
+            }
+        }
+        .ZoomIn => {
+            s.ctx_open = false
+            let next = clamp_f(s.font_size_pt + 1.0, 7.0, 32.0)
+            s.font_size_pt = next
+            s.pending.push(.ApplyFont { size_pt: next })
+        }
+        .ZoomOut => {
+            s.ctx_open = false
+            let next = clamp_f(s.font_size_pt - 1.0, 7.0, 32.0)
+            s.font_size_pt = next
+            s.pending.push(.ApplyFont { size_pt: next })
+        }
+        .ZoomReset => {
+            s.ctx_open = false
+            s.font_size_pt = s.cfg.font_size
+            s.pending.push(.ApplyFont { size_pt: s.cfg.font_size })
+        }
+        .ReloadConfig => {
+            s.ctx_open = false
+            s.pending.push(.ReloadConfig)
+        }
+        .OpenContextMenu { x, y } => {
+            s.ctx_open = true
+            s.ctx_x = x
+            s.ctx_y = y
+        }
+        .CloseContextMenu => {
+            s.ctx_open = false
+            cmds.focus(term_focus_id())
+        }
+        .FocusPane => {
+            cmds.focus(term_focus_id())
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host Side-Effect Engine (PTYs, Clipboard, Font Metrics, Media Sync)
+// ---------------------------------------------------------------------------
+
+priv fn close_all_ptys(move ptys: Vec<PtySlot>)
+    needs { pty.PtySys, std.os.Libc }
+{
+    std.Vec.drain_with(move ptys) { move slot =>
+        let PtySlot { id: _, session } = move slot
+        let _ = ui.terminal.LocalSession.kill_and_close(move session)
+    }
+}
+
+priv fn take_pty_slot(mut ptys: Vec<PtySlot>, id: u64) -> Option<PtySlot> {
+    let found: Option<PtySlot> = .None
+    let kept = Vec.new_linear<PtySlot>()
+    loop {
+        let slot = ptys.pop_linear() catch { NotFound => break }
+        if slot.id == id {
+            match move found {
+                .None => {
+                    found = .Some(move slot)
+                }
+                .Some(prev) => {
+                    found = .Some(move prev)
+                    kept.push_linear(move slot)
+                }
+            }
+        } else {
+            kept.push_linear(move slot)
+        }
+    }
+    std.Vec.drain_with(move kept) { move slot =>
+        ptys.push_linear(move slot)
+    }
+    move found
+}
+
+priv fn tab_index_by_id(tabs: Vec<TabEntry>, id: u64) -> Option<u64> {
+    for i in 0..tabs.len() {
+        let .Some(t) = tabs.get_view(i) else { continue }
+        if t.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn launch_url_detached(url: str, cwd: str)
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.Command {
+        program: "xdg-open",
+        args: [url.clone()],
+        cwd: cwd.clone(),
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child_res = try { std.sys.spawn_io(cmd, opts)? }
+    if move child_res is .Ok(child) {
+        match move child.detach() {
+            .Ok(_) => {}
+            .Err(std.sys.IoDetachError { child: rem, .. }) => {
+                std.sys.IoChild.abort(move rem)
+            }
+        }
+    }
+}
+
+priv fn write_clipboard(mut r: ui.app.Runner<Win, Msg>, text: str)
+    needs { ui.WindowHost }
+{
+    let _ = r.with_window(.Main) { mut win =>
+        let _ = win.clipboard_write(text)
+    }
+}
+
+priv fn read_clipboard(mut r: ui.app.Runner<Win, Msg>) -> Option<str>
+    needs { ui.WindowHost }
+{
+    let out: Option<str> = .None
+    let _ = r.with_window(.Main) { mut win =>
+        out = win.clipboard_read()
+    }
+    out
+}
+
+priv fn measure_font_metrics(mut r: ui.app.Runner<Win, Msg>, family: str, size_pt: f32, pad_pt: f32, scale: f32) -> ui.terminal.CellMetrics
+    needs { ui.WindowHost }
+{
+    r.font(FACE_TERM_REG, family, 0u8)
+    r.font(FACE_TERM_BOLD, family, 3u8)
+
+    let cw: f32 = size_pt * 0.60
+    let ascent: f32 = size_pt * 1.05
+    let descent: f32 = size_pt * 0.30
+    let ch: f32 = ascent + descent
+
+    let _ = r.with_window(.Main) { mut win =>
+        let w10 = win.measure_text("MMMMMMMMMM", size_pt, 0u8, family)
+        if std.f32.is_finite(w10) && w10 > 10.0 {
+            cw = w10 / 10.0
+        }
+        if win.font_metrics(size_pt, FACE_TERM_REG) is .Some(fm) {
+            if fm.valid() {
+                ascent = fm.ascent
+                descent = fm.descent
+                let lh = fm.line_h()
+                if std.f32.is_finite(lh) && lh > size_pt * 0.8 {
+                    ch = lh
+                } else {
+                    ch = ascent + descent
+                }
+            }
+        }
+    }
+
+    ui.terminal.CellMetrics {
+        cell_w: cw,
+        cell_h: ch,
+        ascent: ascent,
+        descent: descent,
+        pad_x: pad_pt,
+        pad_y: pad_pt,
+        scale_factor: if scale > 0.0 { scale } else { 1.0 },
+    }
+}
+
+priv fn process_actions(
+    mut r: ui.app.Runner<Win, Msg>,
+    mut s: AppState,
+    mut ptys: Vec<PtySlot>,
+    tab_id: u64,
+    move actions: Vec<ui.terminal.PaneAction>,
+)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process }
+{
+    for i in 0..actions.len() {
+        let act = actions.get(i) catch { NotFound => continue }
+        match move act {
+            .SendBytes(bytes) => {
+                if take_pty_slot(mut ptys, tab_id) is .Some(slot) {
+                    let sent = try { slot.session.send(bytes.view_of())? }
+                    if sent.is_err() {
+                        let PtySlot { id: _, session } = move slot
+                        let _ = ui.terminal.LocalSession.close(move session)
+                        s.pending.push(.CloseTab { id: tab_id })
+                    } else {
+                        ptys.push_linear(move slot)
+                    }
+                }
+            }
+            .ResizePty { size, pixels } => {
+                if take_pty_slot(mut ptys, tab_id) is .Some(slot) {
+                    let resized = try { slot.session.resize(size, pixels)? }
+                    if resized.is_err() {
+                        // PTY may have exited concurrently; EOF drain handles teardown.
+                    }
+                    ptys.push_linear(move slot)
+                }
+            }
+            .CopyText(txt) => {
+                write_clipboard(mut r, txt)
+            }
+            .RequestPaste => {
+                if read_clipboard(mut r) is .Some(clip) {
+                    if !clip.is_empty() {
+                        s.pending.push(.SendInput { id: tab_id, input: .Paste(move clip) })
+                    }
+                }
+            }
+            .OpenLink(target) => {
+                let cwd = match tab_index_by_id(s.tabs, tab_id) {
+                    .Some(ix) => match s.tabs.get_view(ix) {
+                        .Some(t) => t.cwd.clone()
+                        .None => s.init_cwd.clone()
+                    }
+                    .None => s.init_cwd.clone()
+                }
+                match move target {
+                    .Url(u) => launch_url_detached(u, cwd)
+                    .File { path, .. } => launch_url_detached(path, cwd)
+                }
+            }
+            .TitleChanged(title) => {
+                if tab_index_by_id(s.tabs, tab_id) is .Some(ix) {
+                    if !title.is_empty() {
+                        s.tabs[ix].title = title
+                    }
+                }
+            }
+            .CwdChanged(cwd) => {
+                if tab_index_by_id(s.tabs, tab_id) is .Some(ix) {
+                    let clean = ui.terminal.strip_file_uri_cwd(cwd)
+                    if !clean.is_empty() {
+                        s.tabs[ix].cwd = clean
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn spawn_pty_for_tab(
+    mut s: AppState,
+    mut ptys: Vec<PtySlot>,
+    id: u64,
+    cwd: str,
+    program: str,
+    args: Vec<str>,
+)
+    needs { std.sys.Env, pty.PtySys, std.os.Libc }
+{
+    let .Some(ix) = tab_index_by_id(s.tabs, id) else { return }
+    let size = s.tabs[ix].pane.snap.size
+    let prog = if !program.is_empty() {
+        program.clone()
+    } else {
+        std.sys.Env.var("SHELL") ?? "/usr/bin/bash"
+    }
+    let spawn_args: Vec<str> = if !program.is_empty() {
+        args.clone()
+    } else if prog.ends_with("bash") {
+        ["-l"]
+    } else {
+        []
+    }
+    let extra_env: [(str, str); 4] = [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "bloodterm"),
+        ("TERM_PROGRAM_VERSION", "0.1.0"),
+    ]
+
+    let spawned = try {
+        ui.terminal.LocalSession.spawn_with_env(prog, spawn_args.view_of(), cwd, size, extra_env)?
+    }
+    match move spawned {
+        .Ok(sess) => {
+            let raw_fd = sess.wait_handle().as_raw_fd()
+            s.tabs[ix].raw_fd = raw_fd
+            ptys.push_linear(PtySlot { id: id, session: move sess })
+        }
+        .Err(_) => {
+            s.tabs[ix].exited = true
+            let err_msg = std.bytes.of_str("\r\n[bloodterm] failed to spawn shell\r\n")
+            let acts: Vec<ui.terminal.PaneAction> = []
+            s.tabs[ix].pane.feed(err_msg.view_of(), std.perf.now_ns(), mut acts)
+        }
+    }
+}
+
+priv fn drain_tab_pty(
+    mut r: ui.app.Runner<Win, Msg>,
+    mut s: AppState,
+    mut ptys: Vec<PtySlot>,
+    tab_id: u64,
+    limits: ui.terminal.KittyTransferLimits,
+    mut scratch: std.bytes.Bytes,
+) -> bool
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process, ui.terminal.KittyTransferSys }
+{
+    let .Some(ix) = tab_index_by_id(s.tabs, tab_id) else { return false }
+    let .Some(slot) = take_pty_slot(mut ptys, tab_id) else { return false }
+
+    let changed = false
+    let hit_eof = false
+    let now_ns = std.perf.now_ns()
+    let actions: Vec<ui.terminal.PaneAction> = []
+
+    // Drain up to 32 chunks (~2 MiB) per turn so massive outputs never freeze input.
+    for _chunk in 0u64..32u64 {
+        scratch.clear()
+        let rd = try { slot.session.poll_read(mut scratch)? }
+        match move rd {
+            .Ok(.Ready(n)) => {
+                if n > 0u64 {
+                    s.tabs[ix].pane.feed_local_deferred(scratch.view_of(), now_ns, limits, mut actions)
+                    changed = true
+                }
+            }
+            .Ok(.Pending) => break
+            .Ok(.Eof) => {
+                hit_eof = true
+                break
+            }
+            .Err(_) => {
+                hit_eof = true
+                break
+            }
+        }
+    }
+
+    if !hit_eof && slot.session.has_pending_tx() {
+        let flushed = try { slot.session.flush_tx()? }
+        if flushed.is_err() {
+            hit_eof = true
+        }
+    }
+
+    // Check password-input line mode (e.g., sudo / ssh password prompt).
+    let lm = slot.session.line_mode()
+    s.tabs[ix].pane.set_password_input(lm.is_password_prompt())
+
+    if hit_eof {
+        let PtySlot { id: _, session } = move slot
+        let _ = ui.terminal.LocalSession.close(move session)
+        s.tabs[ix].exited = true
+        s.tabs[ix].raw_fd = .None
+        s.pending.push(.CloseTab { id: tab_id })
+        changed = true
+    } else {
+        ptys.push_linear(move slot)
+    }
+
+    if s.tabs[ix].pane.has_pending_snapshot() {
+        s.tabs[ix].pane.flush_snapshot()
+        changed = true
+    }
+
+    if !actions.is_empty() {
+        process_actions(mut r, mut s, mut ptys, tab_id, move actions)
+        changed = true
+    }
+
+    if s.tabs[ix].pane.has_pending_media_sync() {
+        let _ = r.with_window(.Main) { mut win =>
+            s.tabs[ix].pane.sync_gpu_media(mut win)
+        }
+        changed = true
+    }
+
+    changed
+}
+
+priv fn close_tab_by_id(
+    mut r: ui.app.Runner<Win, Msg>,
+    mut s: AppState,
+    mut ptys: Vec<PtySlot>,
+    tab_id: u64,
+)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc }
+{
+    if take_pty_slot(mut ptys, tab_id) is .Some(slot) {
+        let PtySlot { id: _, session } = move slot
+        let _ = ui.terminal.LocalSession.kill_and_close(move session)
+    }
+    let .Some(ix) = tab_index_by_id(s.tabs, tab_id) else { return }
+    let _ = r.with_window(.Main) { mut win =>
+        s.tabs[ix].pane.release_gpu_media(mut win)
+    }
+    let next_tabs: Vec<TabEntry> = []
+    for i in 0..s.tabs.len() {
+        let cur = s.tabs.get(i) catch { NotFound => continue }
+        if cur.id != tab_id {
+            next_tabs.push(move cur)
+        }
+    }
+    s.tabs = move next_tabs
+    if s.tabs.is_empty() {
+        r.request_quit()
+        return
+    }
+    if s.active_idx >= s.tabs.len() {
+        s.active_idx = s.tabs.len() - 1u64
+    }
+    if s.tabs.len() == 1u64 {
+        s.pending.push(.ResizeAll { win_w: s.win_w, win_h: s.win_h })
+    }
+}
+
+priv fn resize_all_tabs(
+    mut r: ui.app.Runner<Win, Msg>,
+    mut s: AppState,
+    mut ptys: Vec<PtySlot>,
+    win_w: f32,
+    win_h: f32,
+)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process }
+{
+    s.win_w = win_w
+    s.win_h = win_h
+    let ph = pane_height(s)
+    let now_ns = std.perf.now_ns()
+    for i in 0..s.tabs.len() {
+        let tid = s.tabs[i].id
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.tabs[i].pane.handle_input(.Resize { width_pt: win_w, height_pt: ph }, now_ns, mut actions)
+        if !actions.is_empty() {
+            process_actions(mut r, mut s, mut ptys, tid, move actions)
+        }
+    }
+}
+
+priv fn reload_live_config(
+    mut r: ui.app.Runner<Win, Msg>,
+    mut s: AppState,
+    mut ptys: Vec<PtySlot>,
+    reset_font_size: bool,
+)
+    needs { std.sys.Fs, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Process }
+{
+    let new_cfg = load_kitty_config(s.home)
+    s.cfg_stamp = config_mtime_stamp(s.home)
+    if reset_font_size {
+        s.font_size_pt = new_cfg.font_size
+    }
+    s.metrics = measure_font_metrics(mut r, new_cfg.font_family, s.font_size_pt, new_cfg.padding_pt, s.scale)
+    s.cfg = move new_cfg
+    for i in 0..s.tabs.len() {
+        apply_cfg_to_pane(mut s.tabs[i].pane, s.cfg, s.metrics, s.font_size_pt)
+    }
+    resize_all_tabs(mut r, mut s, mut ptys, s.win_w, s.win_h)
+}
+
+priv fn flush_host_cmds(
+    mut r: ui.app.Runner<Win, Msg>,
+    mut s: AppState,
+    mut ptys: Vec<PtySlot>,
+    limits: ui.terminal.KittyTransferLimits,
+    mut scratch: std.bytes.Bytes,
+) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc, ui.terminal.KittyTransferSys }
+{
+    if s.pending.is_empty() { return false }
+    let cmds = std.mem.replace(mut s.pending, [])
+    let dirty = false
+
+    for i in 0..cmds.len() {
+        let cmd = cmds.get(i) catch { NotFound => continue }
+        match move cmd {
+            .SpawnTab { id, cwd, program, args } => {
+                spawn_pty_for_tab(mut s, mut ptys, id, cwd, program, args)
+                dirty = true
+            }
+            .CloseTab { id } => {
+                close_tab_by_id(mut r, mut s, mut ptys, id)
+                dirty = true
+            }
+            .DrainPty { id } => {
+                if drain_tab_pty(mut r, mut s, mut ptys, id, limits, mut scratch) {
+                    dirty = true
+                }
+            }
+            .SendInput { id, input } => {
+                if tab_index_by_id(s.tabs, id) is .Some(ix) {
+                    let actions: Vec<ui.terminal.PaneAction> = []
+                    s.tabs[ix].pane.handle_input(input, std.perf.now_ns(), mut actions)
+                    if !actions.is_empty() {
+                        process_actions(mut r, mut s, mut ptys, id, move actions)
+                    }
+                    dirty = true
+                }
+            }
+            .ResizeAll { win_w, win_h } => {
+                resize_all_tabs(mut r, mut s, mut ptys, win_w, win_h)
+                dirty = true
+            }
+            .RequestClipboardPaste { id } => {
+                if read_clipboard(mut r) is .Some(clip) {
+                    if !clip.is_empty() {
+                        if tab_index_by_id(s.tabs, id) is .Some(ix) {
+                            let actions: Vec<ui.terminal.PaneAction> = []
+                            s.tabs[ix].pane.handle_input(.Paste(move clip), std.perf.now_ns(), mut actions)
+                            if !actions.is_empty() {
+                                process_actions(mut r, mut s, mut ptys, id, move actions)
+                            }
+                            dirty = true
+                        }
+                    }
+                }
+            }
+            .ApplyFont { size_pt } => {
+                s.metrics = measure_font_metrics(mut r, s.cfg.font_family, size_pt, s.cfg.padding_pt, s.scale)
+                for ti in 0..s.tabs.len() {
+                    apply_cfg_to_pane(mut s.tabs[ti].pane, s.cfg, s.metrics, size_pt)
+                }
+                resize_all_tabs(mut r, mut s, mut ptys, s.win_w, s.win_h)
+                dirty = true
+            }
+            .ReloadConfig => {
+                reload_live_config(mut r, mut s, mut ptys, true)
+                dirty = true
+            }
+            .CheckThemeHotReload => {
+                let stamp = config_mtime_stamp(s.home)
+                if stamp != s.cfg_stamp {
+                    reload_live_config(mut r, mut s, mut ptys, false)
+                    dirty = true
+                }
+            }
+            .Tick { now_ns } => {
+                for ti in 0..s.tabs.len() {
+                    let tid = s.tabs[ti].id
+                    let actions: Vec<ui.terminal.PaneAction> = []
+                    s.tabs[ti].pane.tick(now_ns, mut actions)
+                    if !actions.is_empty() {
+                        process_actions(mut r, mut s, mut ptys, tid, move actions)
+                        dirty = true
+                    }
+                    let (anim_changed, _) = s.tabs[ti].anim.step_visible(
+                        mut s.tabs[ti].pane.term,
+                        s.tabs[ti].pane.media.draws.view_of(),
+                        now_ns,
+                    )
+                    if anim_changed {
+                        if s.tabs[ti].pane.has_pending_media_sync() {
+                            let _ = r.with_window(.Main) { mut win =>
+                                s.tabs[ti].pane.sync_gpu_media(mut win)
+                            }
+                        }
+                        dirty = true
+                    }
+                    if s.tabs[ti].pane.dirty {
+                        dirty = true
+                    }
+                }
+            }
+            .ClearScrollback { id } => {
+                if tab_index_by_id(s.tabs, id) is .Some(ix) {
+                    s.tabs[ix].pane.clear_scrollback()
+                    dirty = true
+                }
+            }
+        }
+    }
+
+    dirty
+}
+
+priv struct CliOpts {
+    dir: str,
+    title: str,
+    cmd: Vec<str>,
+}
+
+priv fn parse_cli_args(args: Vec<str>, fallback_dir: str) -> CliOpts {
+    let dir = fallback_dir.clone()
+    let title = ""
+    let cmd: Vec<str> = []
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args.get_cloned(i) ?? ""
+        if arg == "--directory" || arg == "-d" || arg == "--working-directory" {
+            if i + 1u64 < n {
+                if args.get_cloned(i + 1u64) is .Some(d) {
+                    dir = move d
+                }
+                i += 2u64
+                continue
+            }
+        } else if arg.starts_with("--directory=") {
+            dir = arg[12..arg.len()].clone()
+            i += 1u64
+            continue
+        } else if arg == "--title" || arg == "-T" {
+            if i + 1u64 < n {
+                if args.get_cloned(i + 1u64) is .Some(t) {
+                    title = move t
+                }
+                i += 2u64
+                continue
+            }
+        } else if arg == "-e" || arg == "--" {
+            let j = i + 1u64
+            while j < n {
+                let c = args.get_cloned(j) ?? ""
+                cmd.push(move c)
+                j += 1u64
+            }
+            break
+        }
+        i += 1u64
+    }
+    CliOpts { dir: dir, title: title, cmd: cmd }
+}
+
+priv fn run_app() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc, ui.terminal.KittyTransferSys }
+{
+    let home = std.sys.Env.var("HOME") ?? "/root"
+    let pwd = std.sys.Env.var("PWD") ?? home.clone()
+    let opts = parse_cli_args(std.os.args(), pwd)
+    let cfg = load_kitty_config(home)
+    let stamp = config_mtime_stamp(home)
+    let font_pt = cfg.font_size
+    let init_metrics = ui.terminal.CellMetrics {
+        cell_w: font_pt * 0.60,
+        cell_h: font_pt * 1.35,
+        ascent: font_pt * 1.05,
+        descent: font_pt * 0.30,
+        pad_x: cfg.padding_pt,
+        pad_y: cfg.padding_pt,
+        scale_factor: 1.5,
+    }
+    let init_w: f32 = 680.0
+    let init_h: f32 = 460.0
+
+    let first_tab = make_tab_entry(1u64, opts.dir, cfg, init_metrics, font_pt, init_w, init_h)
+    let state = AppState {
+        home: home,
+        init_cwd: opts.dir.clone(),
+        custom_title: opts.title,
+        custom_cmd: opts.cmd,
+        cfg: move cfg,
+        cfg_stamp: stamp,
+        font_size_pt: font_pt,
+        metrics: init_metrics,
+        win_w: init_w,
+        win_h: init_h,
+        scale: 1.5,
+        tabs: [move first_tab],
+        active_idx: 0u64,
+        next_tab_id: 2u64,
+        ctx_open: false,
+        ctx_x: 80.0,
+        ctx_y: 80.0,
+        wheel_accum: 0.0,
+        pending: [],
+    }
+
+    let ptys = Vec.new_linear<PtySlot>()
+    defer close_all_ptys(move ptys)
+
+    let tmpdir = std.sys.Env.var("TMPDIR")
+    let kitty_limits = ui.terminal.KittyTransferLimits.local_with_tmpdir(tmpdir)
+    let scratch = std.bytes.Bytes.with_capacity(65_536u64)
+
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.font(FACE_TERM_REG, state.cfg.font_family, 0u8)
+    r.font(FACE_TERM_BOLD, state.cfg.font_family, 3u8)
+
+    let opened = false
+    while r.next(mut state, shell, draw, on) {
+        if !opened {
+            if r.has_open_error(.Main) {
+                return 2u8
+            }
+            if r.is_open(.Main) {
+                opened = true
+                state.metrics = measure_font_metrics(mut r, state.cfg.font_family, state.font_size_pt, state.cfg.padding_pt, state.scale)
+                apply_cfg_to_pane(mut state.tabs[0].pane, state.cfg, state.metrics, state.font_size_pt)
+                resize_all_tabs(mut r, mut state, mut ptys, state.win_w, state.win_h)
+                let (prog, prog_args): (str, Vec<str>) = if !state.custom_cmd.is_empty() {
+                    let p0 = state.custom_cmd.get_cloned(0) ?? ""
+                    let rest: Vec<str> = []
+                    for ci in 1u64..state.custom_cmd.len() {
+                        let a = state.custom_cmd.get_cloned(ci) ?? ""
+                        rest.push(move a)
+                    }
+                    (p0, rest)
+                } else {
+                    ("", [])
+                }
+                spawn_pty_for_tab(mut state, mut ptys, 1u64, state.init_cwd.clone(), prog, prog_args)
+                let _ = r.send(mut state, .Main, .FocusPane, |mut s, move m, mut c| on(mut s, move m, mut c))
+                r.invalidate(.Main)
+            }
+        }
+
+        if flush_host_cmds(mut r, mut state, mut ptys, kitty_limits, mut scratch) {
+            r.invalidate(.Main)
+        }
+    }
+
+    if !opened && r.open_error_count() > 0 { 2u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys } {
+        run_app()
+    }
+}
+
+test "renders single-tab, multi-tab, and context menu headlessly" {
+    let cfg = default_kitty_config()
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let t1 = make_tab_entry(1u64, "/root", cfg, metrics, 11.0, 680.0, 460.0)
+    let sample = std.bytes.of_str("\x1b[1;33mBloodTerm\x1b[0m ready\r\n$ ")
+    let acts: Vec<ui.terminal.PaneAction> = []
+    t1.pane.feed(sample.view_of(), 0u64, mut acts)
+
+    let s = AppState {
+        home: "/root",
+        init_cwd: "/root",
+        custom_title: "",
+        custom_cmd: [],
+        cfg: move cfg,
+        cfg_stamp: (0, 0),
+        font_size_pt: 11.0,
+        metrics: metrics,
+        win_w: 680.0,
+        win_h: 460.0,
+        scale: 1.0,
+        tabs: [move t1],
+        active_idx: 0u64,
+        next_tab_id: 2u64,
+        ctx_open: false,
+        ctx_x: 100.0,
+        ctx_y: 100.0,
+        wheel_accum: 0.0,
+        pending: [],
+    }
+
+    let w = ui.Scene.open<Msg>(512, 680.0, 460.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .NewTab, mut cmds)
+    assert s.tabs.len() == 2u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+    on(mut s, .OpenContextMenu { x: 140.0, y: 120.0 }, mut cmds)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+}
+
+test "spawns real POSIX PTY and feeds output into PaneState" {
+    provide { pty.PtySys, std.os.Libc } {
+        let size = vt.GridSize.new(24u64, 80u64)
+        let args: [str; 1] = ["BLOODTERM_PTY_OK"]
+        let sess = ui.terminal.LocalSession.spawn("/usr/bin/echo", args, "/root", size)?
+        let pane = ui.terminal.PaneState.new(24u64, 80u64, .Dark)
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let acts: Vec<ui.terminal.PaneAction> = []
+        let collected = ""
+
+        for _step in 0u64..40u64 {
+            let _ = sess.wait_readable(50i32)
+            buf.clear()
+            let rd = try { sess.poll_read(mut buf)? }
+            match move rd {
+                .Ok(.Ready(n)) => {
+                    if n > 0u64 {
+                        pane.feed(buf.view_of(), 0u64, mut acts)
+                        if try { std.text.from_utf8_slice(buf.view_of())? } is .Ok(s) {
+                            collected.push(s)
+                        }
+                    }
+                }
+                .Ok(.Pending) => {}
+                .Ok(.Eof) | .Err(_) => break
+            }
+        }
+        let _ = ui.terminal.LocalSession.close(move sess)
+        assert collected.contains("BLOODTERM_PTY_OK")
+    }
+}

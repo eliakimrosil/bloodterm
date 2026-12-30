@@ -1,0 +1,145 @@
+namespace bloodterm
+
+@derive(Copy, Eq)
+pub enum TermShortcut {
+    None,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    Copy,
+    Paste,
+    OpenFind,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ReloadConfig,
+    ScrollPageUp,
+    ScrollPageDown,
+}
+
+pub fn vt_mods_from_ui(m: ui.Mods) -> vt.KeyMods {
+    // On Linux, ui.Mods.cmd carries Ctrl and ui.Mods.ctrl carries Super.
+    vt.KeyMods {
+        shift: m.shift,
+        alt: m.opt,
+        ctrl: m.cmd,
+        super_key: m.ctrl,
+    }
+}
+
+pub fn match_shortcut(key: ui.KeyIn, mods: ui.Mods) -> TermShortcut {
+    let ctrl = mods.cmd
+    let shift = mods.shift
+    let alt = mods.opt
+    let sup = mods.ctrl
+
+    if ctrl && shift && !alt && !sup {
+        match key {
+            .Char { ch } => {
+                let lo = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+                match lo {
+                    116u32 => return .NewTab        // Ctrl+Shift+T
+                    119u32 => return .CloseTab      // Ctrl+Shift+W
+                    99u32 => return .Copy           // Ctrl+Shift+C
+                    118u32 => return .Paste         // Ctrl+Shift+V
+                    102u32 => return .OpenFind      // Ctrl+Shift+F
+                    61u32 | 43u32 => return .ZoomIn // Ctrl+Shift+= / +
+                    45u32 | 95u32 => return .ZoomOut // Ctrl+Shift+- / _
+                    48u32 => return .ZoomReset      // Ctrl+Shift+0
+                    _ => {}
+                }
+            }
+            .Right => return .NextTab
+            .Left => return .PrevTab
+            .Tab => return .PrevTab
+            .Backspace => return .ZoomReset
+            .F { n } => {
+                if n == 5u8 { return .ReloadConfig }
+            }
+            _ => {}
+        }
+    }
+
+    if ctrl && !shift && !alt && !sup {
+        match key {
+            .Tab => return .NextTab
+            _ => {}
+        }
+    }
+
+    if !ctrl && shift && !alt && !sup {
+        match key {
+            .PageUp => return .ScrollPageUp
+            .PageDown => return .ScrollPageDown
+            _ => {}
+        }
+    }
+
+    .None
+}
+
+pub fn vt_key_from_ui(key: ui.KeyIn) -> Option<vt.Key> {
+    match key {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32u32))
+        .Insert => .Some(.Insert)
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F { n } => .Some(.F(n))
+        .Char { ch } => .Some(.Char(ch))
+        .Hotkey { .. } => .None
+    }
+}
+
+pub fn vt_button_from_ui(btn: ui.Button) -> vt.MouseButton {
+    match btn {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+pub fn click_kind_from_u32(clicks: u32) -> ui.terminal.ClickKind {
+    if clicks >= 3u32 {
+        .Triple
+    } else if clicks == 2u32 {
+        .Double
+    } else {
+        .Single
+    }
+}
+
+pub fn single_char_scalar(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let dec = std.text.decode_char(text, 0)
+    if dec.len == text.len() {
+        let u: u32 = dec.c
+        .Some(u)
+    } else {
+        .None
+    }
+}
+
+test "maps Kitty Ctrl+Shift shortcuts and leaves Ctrl+C/D for shell" {
+    assert match_shortcut(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }) == .NewTab
+    assert match_shortcut(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }) == .Copy
+    assert match_shortcut(.Char { ch: 'v' }, ui.Mods { cmd: true, shift: true }) == .Paste
+    assert match_shortcut(.Char { ch: 'f' }, ui.Mods { cmd: true, shift: true }) == .OpenFind
+    assert match_shortcut(.Char { ch: 'c' }, ui.Mods { cmd: true }) == .None
+    assert match_shortcut(.Char { ch: 'd' }, ui.Mods { cmd: true }) == .None
+    assert match_shortcut(.PageUp, ui.Mods { shift: true }) == .ScrollPageUp
+    assert vt_key_from_ui(.Enter) == .Some(.Enter)
+    assert vt_key_from_ui(.F { n: 4u8 }) == .Some(.F(4u8))
+    assert single_char_scalar("b") == .Some(98u32)
+}

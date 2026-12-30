@@ -1,0 +1,338 @@
+namespace bloodterm
+
+pub struct KittyThemeColors {
+    pub term_theme: ui.terminal.Theme,
+    pub selection_fg: Option<vt.Rgb>,
+    pub tab_bar_bg: ui.Color,
+    pub active_tab_bg: ui.Color,
+    pub active_tab_fg: ui.Color,
+    pub inactive_tab_bg: ui.Color,
+    pub inactive_tab_fg: ui.Color,
+    pub active_border: ui.Color,
+    pub inactive_border: ui.Color,
+    pub is_dark: bool,
+}
+
+pub struct KittyConfig {
+    pub font_family: str = "Adwaita Mono",
+    pub font_size: f32 = 11.0,
+    pub scrollback_lines: u64 = 5000,
+    pub padding_pt: f32 = 6.0,
+    pub confirm_close: bool = false,
+    pub colors: KittyThemeColors,
+}
+
+priv fn hex_nib(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_hex_color(raw: str) -> Option<vt.Rgb> {
+    let s = raw.trim()
+    let hex = if s.starts_with("#") { s[1..s.len()].clone() } else { s }
+    if hex.len() != 6 { return .None }
+    let .Some(r0) = hex_nib(hex.byte(0)) else { return .None }
+    let .Some(r1) = hex_nib(hex.byte(1)) else { return .None }
+    let .Some(g0) = hex_nib(hex.byte(2)) else { return .None }
+    let .Some(g1) = hex_nib(hex.byte(3)) else { return .None }
+    let .Some(b0) = hex_nib(hex.byte(4)) else { return .None }
+    let .Some(b1) = hex_nib(hex.byte(5)) else { return .None }
+    .Some(vt.Rgb {
+        r: (r0 << 4u8) | r1,
+        g: (g0 << 4u8) | g1,
+        b: (b0 << 4u8) | b1,
+    })
+}
+
+priv fn rgb_ui(c: vt.Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+priv fn is_dark_rgb(c: vt.Rgb) -> bool {
+    let luma: u32 = c.r.to_u32() * 299u32 + c.g.to_u32() * 587u32 + c.b.to_u32() * 114u32
+    luma < 128000u32
+}
+
+pub fn default_kitty_colors() -> KittyThemeColors {
+    let th = ui.terminal.Theme.dark()
+    KittyThemeColors {
+        term_theme: move th,
+        selection_fg: .None,
+        tab_bar_bg: ui.Color.from_rgb(0x0b0d11u32, 1.0),
+        active_tab_bg: ui.Color.from_rgb(0x282d38u32, 1.0),
+        active_tab_fg: ui.Color.from_rgb(0xf1f5f9u32, 1.0),
+        inactive_tab_bg: ui.Color.from_rgb(0x14171fu32, 1.0),
+        inactive_tab_fg: ui.Color.from_rgb(0x8a92a4u32, 1.0),
+        active_border: ui.Color.from_rgb(0x4c8ee8u32, 1.0),
+        inactive_border: ui.Color.from_rgb(0x262a34u32, 1.0),
+        is_dark: true,
+    }
+}
+
+pub fn default_kitty_config() -> KittyConfig {
+    KittyConfig {
+        font_family: "Adwaita Mono",
+        font_size: 11.0,
+        scrollback_lines: 5000,
+        padding_pt: 6.0,
+        confirm_close: false,
+        colors: default_kitty_colors(),
+    }
+}
+
+priv fn read_opt(path: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    let ex = try { std.sys.Fs.exists(path)? }
+    if !(ex is .Ok(true)) { return .None }
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+priv fn split_kv(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let n = trimmed.len()
+    let split_at: Option<u64> = .None
+    for i in 0..n {
+        let ch = trimmed.byte(i)
+        if ch == 32u8 || ch == 9u8 {
+            split_at = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = split_at else { return .None }
+    let k = trimmed[0..ix].clone().trim()
+    let v = trimmed[ix + 1..n].clone().trim()
+    if k.is_empty() || v.is_empty() { return .None }
+    .Some((k, v))
+}
+
+priv fn parse_color_index(key: str) -> Option<u64> {
+    if !key.starts_with("color") { return .None }
+    let rest = key[5..key.len()].clone()
+    let n = std.num.parse_u64(rest) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if n < 16u64 { .Some(n) } else { .None }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn apply_kitty_conf_text(
+    text: str,
+    base_dir: str,
+    depth: u64,
+    mut cfg: KittyConfig,
+)
+    needs { std.sys.Fs }
+{
+    if depth > 4u64 { return }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let .Some(lv) = lines.get_view(i) else { continue }
+        let line = lv.clone()
+        let .Some((key, val)) = split_kv(line) else { continue }
+
+        if key == "include" {
+            let inc_path = if val.starts_with("/") {
+                val.clone()
+            } else {
+                std.path.join(base_dir, val)
+            }
+            if read_opt(inc_path) is .Some(inc_text) {
+                match std.path.parent_view(inc_path) {
+                    .Some(pv) => apply_kitty_conf_text(inc_text, pv.to_owned(), depth + 1u64, mut cfg)
+                    .None => apply_kitty_conf_text(inc_text, base_dir, depth + 1u64, mut cfg)
+                }
+            }
+            continue
+        }
+
+        if parse_color_index(key) is .Some(ci) {
+            if parse_hex_color(val) is .Some(rgb) {
+                cfg.colors.term_theme.ansi[ci] = rgb
+            }
+            continue
+        }
+
+        match key {
+            "font_family" => {
+                if val != "auto" { cfg.font_family = val }
+            }
+            "font_size" => {
+                let parsed = std.num.parse_f64(val) ?? 10.5
+                cfg.font_size = clamp_f32(parsed.to_f32(), 7.0, 32.0)
+            }
+            "scrollback_lines" => {
+                let parsed = std.num.parse_u64(val) ?? 5000u64
+                cfg.scrollback_lines = if parsed < 200u64 { 200u64 } else if parsed > 100_000u64 { 100_000u64 } else { parsed }
+            }
+            "window_padding_width" => {
+                let parsed = std.num.parse_f64(val) ?? 6.0
+                cfg.padding_pt = clamp_f32(parsed.to_f32(), 0.0, 32.0)
+            }
+            "confirm_os_window_close" => {
+                cfg.confirm_close = val != "0" && val != "no" && val != "false"
+            }
+            "background" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.term_theme.bg = rgb
+                    cfg.colors.is_dark = is_dark_rgb(rgb)
+                }
+            }
+            "foreground" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.term_theme.fg = rgb
+                }
+            }
+            "cursor" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.term_theme.cursor = rgb
+                }
+            }
+            "cursor_text_color" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.term_theme.cursor_text = rgb
+                }
+            }
+            "selection_background" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.term_theme.selection_bg = rgb
+                    cfg.colors.term_theme.selection_alpha = 0.72
+                }
+            }
+            "selection_foreground" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.selection_fg = .Some(rgb)
+                }
+            }
+            "url_color" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.term_theme.link_color = rgb
+                    cfg.colors.term_theme.active_match_bg = rgb
+                }
+            }
+            "tab_bar_background" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.tab_bar_bg = rgb_ui(rgb)
+                }
+            }
+            "active_tab_background" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.active_tab_bg = rgb_ui(rgb)
+                }
+            }
+            "active_tab_foreground" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.active_tab_fg = rgb_ui(rgb)
+                }
+            }
+            "inactive_tab_background" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.inactive_tab_bg = rgb_ui(rgb)
+                }
+            }
+            "inactive_tab_foreground" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.inactive_tab_fg = rgb_ui(rgb)
+                }
+            }
+            "active_border_color" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.active_border = rgb_ui(rgb)
+                }
+            }
+            "inactive_border_color" => {
+                if parse_hex_color(val) is .Some(rgb) {
+                    cfg.colors.inactive_border = rgb_ui(rgb)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn load_kitty_config(home: str) -> KittyConfig
+    needs { std.sys.Fs }
+{
+    let cfg = default_kitty_config()
+    let kitty_dir = "$home/.config/kitty"
+    let conf_path = "$kitty_dir/kitty.conf"
+    if read_opt(conf_path) is .Some(text) {
+        apply_kitty_conf_text(text, kitty_dir, 0u64, mut cfg)
+    } else if read_opt("$kitty_dir/current-theme.conf") is .Some(theme_text) {
+        apply_kitty_conf_text(theme_text, kitty_dir, 0u64, mut cfg)
+    }
+    cfg
+}
+
+pub fn config_mtime_stamp(home: str) -> (i64, i64)
+    needs { std.sys.Fs }
+{
+    let m1: i64 = match try { std.sys.Fs.lstat("$home/.config/kitty/kitty.conf")? } {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0
+    }
+    let m2: i64 = match try { std.sys.Fs.lstat("$home/.config/kitty/current-theme.conf")? } {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0
+    }
+    (m1, m2)
+}
+
+test "loads kitty.conf and included current-theme.conf in MemFs" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/root/.config/kitty")?
+        std.sys.write_text(
+            "/root/.config/kitty/kitty.conf",
+            """
+            scrollback_lines 5000
+            window_padding_width 6
+            font_family      Adwaita Mono
+            font_size        10.5
+            include current-theme.conf
+            """,
+        )?
+        std.sys.write_text(
+            "/root/.config/kitty/current-theme.conf",
+            """
+            background #0E0905
+            foreground #F7E8D4
+            cursor #FF9500
+            selection_background #662D00
+            selection_foreground #FFFFFF
+            color1 #FF3B30
+            color4 #4DA6FF
+            """,
+        )?
+
+        let cfg = load_kitty_config("/root")
+        assert cfg.font_family == "Adwaita Mono"
+        assert cfg.scrollback_lines == 5000
+        assert cfg.colors.term_theme.bg == vt.Rgb { r: 0x0eu8, g: 0x09u8, b: 0x05u8 }
+        assert cfg.colors.term_theme.fg == vt.Rgb { r: 0xf7u8, g: 0xe8u8, b: 0xd4u8 }
+        assert cfg.colors.term_theme.cursor == vt.Rgb { r: 0xffu8, g: 0x95u8, b: 0x00u8 }
+        assert cfg.colors.term_theme.ansi[1] == vt.Rgb { r: 0xffu8, g: 0x3bu8, b: 0x30u8 }
+        assert cfg.colors.term_theme.ansi[4] == vt.Rgb { r: 0x4du8, g: 0xa6u8, b: 0xffu8 }
+        assert cfg.colors.selection_fg == .Some(vt.Rgb { r: 255u8, g: 255u8, b: 255u8 })
+        assert cfg.colors.is_dark
+        let st = config_mtime_stamp("/root")
+        assert st.0 >= 0 && st.1 >= 0
+    }
+}
