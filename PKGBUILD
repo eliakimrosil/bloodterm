@@ -58,21 +58,32 @@ prepare() {
         bsdtar -xf "$srcdir/wgpu-linux-aarch64-release.zip" -C "$srcdir/wgpu"
     fi
 
-    cp "$startdir"/package.blood "$startdir"/package.lock "$startdir"/*.blood "$srcdir/build-src/"
+    cp "$startdir"/package.lock "$startdir"/*.blood "$srcdir/build-src/"
+
+    cat > "$srcdir/wgpu-clang" <<EOF
+#!/bin/sh
+exec clang -Wno-unused-command-line-argument -DUI_LINUX_HAS_WGPU=1 -L"$srcdir/wgpu/lib" -Wl,-rpath,"/usr/lib/$pkgname" "\$@"
+EOF
+    chmod +x "$srcdir/wgpu-clang"
 }
 
 build() {
+    if [[ ! -f /usr/include/webgpu/webgpu.h && ! -f /usr/local/include/webgpu/webgpu.h ]]; then
+        echo "ERROR: Blood requires webgpu/webgpu.h and webgpu/wgpu.h under /usr/include/webgpu or /usr/local/include/webgpu." >&2
+        echo "Install them once from wgpu-native v${_wgpu_ver}:" >&2
+        echo "  sudo install -Dm644 \"$srcdir/wgpu/include/webgpu/\"*.h -t /usr/local/include/webgpu/" >&2
+        return 1
+    fi
     cd "$srcdir/build-src"
-    export CPATH="$srcdir/wgpu/include${CPATH:+:$CPATH}"
-    export LIBRARY_PATH="$srcdir/wgpu/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export BLOOD_CC="$srcdir/wgpu-clang"
     export LD_LIBRARY_PATH="$srcdir/wgpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     "$srcdir/blood-toolchain/blood" build -o "$srcdir/build-src/$pkgname"
+    ldd "$srcdir/build-src/$pkgname" | grep -q 'libwgpu_native\.so'
 }
 
 check() {
     cd "$srcdir/build-src"
-    export CPATH="$srcdir/wgpu/include${CPATH:+:$CPATH}"
-    export LIBRARY_PATH="$srcdir/wgpu/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export BLOOD_CC="$srcdir/wgpu-clang"
     export LD_LIBRARY_PATH="$srcdir/wgpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     "$srcdir/blood-toolchain/blood" check
     "$srcdir/blood-toolchain/blood" lint
